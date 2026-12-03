@@ -723,6 +723,9 @@ def _detect_io_from_str(
         full_io = Output(node=ref_io.node, port=seeked_io.replace("outputs.", ""))
     if full_io not in G.nodes:
         raise ValueError(f"IO {seeked_io} not found in graph")
+    if isinstance(G, SemantikonInstanceGraph):
+        assert isinstance(full_io, AIO)
+        return G._get_data_node(io=full_io)
     return G._get_data_node(io=full_io)
 
 
