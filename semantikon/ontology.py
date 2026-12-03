@@ -91,6 +91,7 @@ class SNS:
     if_node: URIRef = BASE["IfNode"]
     else_node: URIRef = BASE["ElseNode"]
     while_node: URIRef = BASE["WhileNode"]
+    body_node: URIRef = BASE["BodyNode"]
 
 
 _NODE_TYPE_CLASSES: dict[str, URIRef] = {
@@ -99,6 +100,15 @@ _NODE_TYPE_CLASSES: dict[str, URIRef] = {
     "collector": SNS.collector_node,
     "if_else": SNS.if_else_node,
     "while": SNS.while_node,
+    "condition": SNS.condition_node,
+    "if": SNS.if_node,
+    "else": SNS.else_node,
+    "body": SNS.body_node,
+}
+
+_CONTROL_FLOW_PARTS: dict[URIRef, tuple[URIRef, ...]] = {
+    SNS.if_else_node: (SNS.condition_node, SNS.if_node, SNS.else_node),
+    SNS.while_node: (SNS.condition_node, SNS.body_node),
 }
 
 ud = UnitsDict()
@@ -660,6 +670,8 @@ def _is_macro_input(
 
 
 def _input_is_connected(io: IO | Node, G: SemantikonDiGraph) -> bool:
+    if G.get_data(io).get("same_as"):
+        return True
     candidate = list(G.predecessors(io))
     n_predecessors = len(candidate)
     if n_predecessors == 0:
@@ -835,7 +847,7 @@ def _wf_input_to_graph(
         )
     if t_box:
         data_node = BASE[G.t_ns + G._get_data_node(io=node_name)]
-        if _input_is_connected(node_name, G):
+        if _input_is_connected(node_name, G) and not data.get("same_as"):
             out = list(G.predecessors(node_name))
             assert len(out) <= 1
             if len(out) == 1:
@@ -885,6 +897,8 @@ def _wf_input_to_graph(
         has_specified_io=SNS.has_participant,
         t_box=t_box,
     )
+    if data.get("same_as"):
+        g += _same_data_to_graph(node_name, G, t_box)
     return g
 
 
@@ -931,6 +945,57 @@ def _wf_output_to_graph(
         has_specified_io=SNS.has_participant,
         t_box=t_box,
     )
+    if data.get("same_as"):
+        g += _same_data_to_graph(node_name, G, t_box)
+    return g
+
+
+def _to_owl_union(classes: list[URIRef]) -> tuple[BNode, Graph]:
+    g = _get_bound_graph()
+    key = sha256(str(classes).encode("utf-8")).hexdigest()
+    head: URIRef | BNode = RDF.nil
+    for i in reversed(range(len(classes))):
+        item = BNode(f"{key}_{i}")
+        g.add((item, RDF.first, classes[i]))
+        g.add((item, RDF.rest, head))
+        head = item
+    union = BNode(f"union_{key}")
+    g.add((union, RDF.type, OWL.Class))
+    g.add((union, OWL.unionOf, head))
+    return union, g
+
+
+def _same_data_to_graph(
+    node_name: IO,
+    G: SemantikonDiGraph,
+    t_box: bool,
+) -> Graph:
+    """
+    The data of a port which comes from one of several sources (the output of a
+    flow control node, or the input of a while node which is fed by the previous
+    body) is the same as the data of the source. In the T-Box,
+    its class is equivalent to the union of the classes of the sources; in the
+    A-Box, it is the same individual as the data of the source which was used.
+    """
+    g = _get_bound_graph()
+    sources = [p for p in G.predecessors(node_name) if isinstance(p, IO)]
+    if t_box:
+        data_node = BASE[G.t_ns + G._get_data_node(io=node_name)]
+        classes = sorted({BASE[G.t_ns + G._get_data_node(io=p)] for p in sources})
+        if len(classes) == 1:
+            g.add((data_node, OWL.equivalentClass, classes[0]))
+        elif len(classes) > 1:
+            union, union_graph = _to_owl_union(classes)
+            g += union_graph
+            g.add((data_node, OWL.equivalentClass, union))
+    else:
+        data_node = BASE[G.a_ns + G._get_data_node(io=node_name)]
+        for source in sources:
+            g.add((data_node, OWL.sameAs, BASE[G.a_ns + G._get_data_node(io=source)]))
+            source_class = G.recipe_graph._get_data_node(
+                io=cast(IO, G.recipe_of(source))
+            )
+            g.add((data_node, RDF.type, BASE[G.t_ns + source_class]))
     return g
 
 
@@ -1016,6 +1081,19 @@ def _wf_io_to_graph(
     return g
 
 
+def _is_conditional_part(G: SemantikonDiGraph, node: Node) -> bool:
+    """
+    Whether the node is a part of an if/else or a while node. Whether a part
+    precedes another one depends on the data, so it is not a T-Box statement.
+    """
+    owner = node.owner
+    return (
+        owner is not None
+        and owner in G.nodes
+        and G.nodes[owner].get("type") in ("if_else", "while")
+    )
+
+
 def _parse_precedes(
     G: SemantikonDiGraph,
     t_box: bool,
@@ -1026,6 +1104,8 @@ def _parse_precedes(
             successors = list(_get_successor_nodes(G, node))
             if t_box:
                 for succ in successors:
+                    if _is_conditional_part(G, node):
+                        continue
                     g += _to_owl_restriction(
                         BASE[G.t_ns + node],
                         SNS.precedes,
@@ -1068,8 +1148,35 @@ def _parse_global_io(
     return g
 
 
+def _control_flow_classes_to_graph(G: SemantikonRecipeGraph) -> Graph:
+    """
+    Define the classes of the flow control nodes present in the graph: an
+    if/else node has a condition, an if and an else node, and a while node has
+    a condition and a body node; all of them are workflow nodes.
+    """
+    g = _get_bound_graph()
+    used = {
+        _NODE_TYPE_CLASSES[data["type"]]
+        for _, data in G.nodes.data()
+        if data.get("type") in _NODE_TYPE_CLASSES
+    }
+    for cls, parts in _CONTROL_FLOW_PARTS.items():
+        if cls not in used:
+            continue
+        g.add((cls, RDF.type, OWL.Class))
+        g.add((cls, RDFS.subClassOf, SNS.workflow_node))
+        for part in parts:
+            g.add((part, RDF.type, OWL.Class))
+            g.add((part, RDFS.subClassOf, SNS.workflow_node))
+            if part != SNS.else_node:
+                g += _to_owl_restriction(cls, SNS.has_part, part)
+    return g
+
+
 def _nx_to_kg(G: SemantikonRecipeGraph | SemantikonInstanceGraph, t_box: bool) -> Graph:
     g = _get_bound_graph()
+    if t_box:
+        g += _control_flow_classes_to_graph(G.recipe_graph)
     for node_name, data in G.nodes.data():
         data = G.get_data(node_name)
         if t_box:
