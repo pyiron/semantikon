@@ -914,9 +914,11 @@ class _GraphBuilder:
                 instances[label] = (label, a_node, data)
         if executed:
             run = {
-                data_label.rsplit("_", 1)[0]
-                if isinstance(node_data, fr.schemas.WhileData)
-                else data_label
+                (
+                    data_label.rsplit("_", 1)[0]
+                    if isinstance(node_data, fr.schemas.WhileData)
+                    else data_label
+                )
                 for data_label in node_data.nodes
             }
             for label in run:

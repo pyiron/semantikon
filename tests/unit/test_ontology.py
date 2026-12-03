@@ -1420,6 +1420,7 @@ class TestOntology(unittest.TestCase):
             self.assertNotIn("-inputs-", str(obj))
             self.assertNotIn("-outputs-", str(obj))
 
+
 @fr.atomic
 def cf_f(x):
     return x + 1
@@ -1477,11 +1478,11 @@ class TestControlFlow(unittest.TestCase):
         self.assertIn(
             (onto.SNS.if_else_node, RDFS.subClassOf, onto.SNS.workflow_node), g
         )
-        self.assertEqual(len(list(g.subjects(RDFS.subClassOf, onto.SNS.if_else_node))), 1)
-        self.assertEqual(len(list(g.objects(None, OWL.equivalentClass))), 1)
-        self.assertNotIn(
-            (onto.SNS.while_node, RDF.type, OWL.Class), g
+        self.assertEqual(
+            len(list(g.subjects(RDFS.subClassOf, onto.SNS.if_else_node))), 1
         )
+        self.assertEqual(len(list(g.objects(None, OWL.equivalentClass))), 1)
+        self.assertNotIn((onto.SNS.while_node, RDF.type, OWL.Class), g)
 
     def test_if_else(self):
         for x in (1, 10):
@@ -1499,9 +1500,7 @@ class TestControlFlow(unittest.TestCase):
         no_iteration = self._kg(cf_wf_while, x=10)
         iterations = self._kg(cf_wf_while, x=1)
         for g in (no_iteration, iterations):
-            self.assertIn(
-                (onto.SNS.while_node, RDF.type, OWL.Class), g
-            )
+            self.assertIn((onto.SNS.while_node, RDF.type, OWL.Class), g)
             self.assertTrue(onto.validate_values(g)[0])
         self.assertGreater(
             self._same_as_count(iterations), self._same_as_count(no_iteration)
