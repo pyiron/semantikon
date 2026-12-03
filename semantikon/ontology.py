@@ -86,12 +86,19 @@ class SNS:
     for_each_node: URIRef = PMD["0000160"]
     distributor_node: URIRef = PMD["0000161"]
     collector_node: URIRef = PMD["0000162"]
+    if_else_node: URIRef = BASE["IfElseNode"]
+    condition_node: URIRef = BASE["ConditionNode"]
+    if_node: URIRef = BASE["IfNode"]
+    else_node: URIRef = BASE["ElseNode"]
+    while_node: URIRef = BASE["WhileNode"]
 
 
 _NODE_TYPE_CLASSES: dict[str, URIRef] = {
     "for_each": SNS.for_each_node,
     "distributor": SNS.distributor_node,
     "collector": SNS.collector_node,
+    "if_else": SNS.if_else_node,
+    "while": SNS.while_node,
 }
 
 ud = UnitsDict()
