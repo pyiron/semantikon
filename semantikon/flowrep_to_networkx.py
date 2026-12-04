@@ -397,9 +397,9 @@ class SemantikonInstanceGraph(nx.DiGraph):
         """Short assertion-level namespace fragment for this graph for RDFS.label."""
         return self.a_ns[:6] + "_"
 
-    def _get_data_node(self, io: IO) -> str:
+    def _get_data_node(self, io: AIO) -> str:
         while True:
-            candidate = [c for c in self.predecessors(io) if isinstance(c, IO)]
+            candidate = [c for c in self.predecessors(io) if isinstance(c, AIO)]
             assert len(candidate) <= 1
             if len(candidate) == 0:
                 return f"{io}_data"
