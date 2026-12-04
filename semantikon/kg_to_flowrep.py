@@ -339,6 +339,10 @@ def _networkx_to_flowrep(G: SemantikonDiGraph) -> fr.schemas.WorkflowRecipe:
             )
         if node_type == "for_each":
             return _process_for_each(node_name)
+        if node_type in ("if_else", "while"):
+            raise NotImplementedError(
+                f"Converting {node_type!r} nodes back to flowrep is not supported yet."
+            )
         func_obj = _get_function_from_dict(node_data.get("function"))
         if node_type == "workflow":
             sorted_input = [

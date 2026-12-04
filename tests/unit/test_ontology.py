@@ -1421,5 +1421,96 @@ class TestOntology(unittest.TestCase):
             self.assertNotIn("-outputs-", str(obj))
 
 
+@fr.atomic
+def cf_f(x):
+    return x + 1
+
+
+@fr.atomic
+def cf_cond(x):
+    return x < 5
+
+
+@fr.atomic
+def cf_body(x):
+    return x + 2
+
+
+@fr.workflow
+def cf_wf_if(x):
+    y = cf_f(x)
+    if cf_cond(y):
+        z = cf_f(y)
+    else:
+        z = cf_body(y)
+    return z
+
+
+@fr.workflow
+def cf_wf_no_else(x):
+    y = cf_f(x)
+    if cf_cond(y):
+        y = cf_body(y)
+    return y
+
+
+@fr.workflow
+def cf_wf_while(x):
+    y = cf_f(x)
+    while cf_cond(y):
+        y = cf_body(y)
+    return y
+
+
+class TestControlFlow(unittest.TestCase):
+    @staticmethod
+    def _kg(wf, **kwargs):
+        data = fr.wfms.run_recipe(wf.flowrep_recipe, **kwargs)
+        return onto.get_knowledge_graph(data, prefix="W")
+
+    def _same_as_count(self, g):
+        return len(list(g.triples((None, OWL.sameAs, None))))
+
+    def test_class_definitions(self):
+        g = self._kg(cf_wf_if, x=1)
+        for cls in (onto.SNS.condition_node, onto.SNS.if_node, onto.SNS.else_node):
+            self.assertIn((cls, RDFS.subClassOf, onto.SNS.workflow_node), g)
+        self.assertIn(
+            (onto.SNS.if_else_node, RDFS.subClassOf, onto.SNS.workflow_node), g
+        )
+        self.assertEqual(
+            len(list(g.subjects(RDFS.subClassOf, onto.SNS.if_else_node))), 1
+        )
+        self.assertEqual(len(list(g.objects(None, OWL.equivalentClass))), 1)
+        self.assertNotIn((onto.SNS.while_node, RDF.type, OWL.Class), g)
+
+    def test_if_else(self):
+        for x in (1, 10):
+            g = self._kg(cf_wf_if, x=x)
+            self.assertEqual(self._same_as_count(g), 1)
+            self.assertTrue(onto.validate_values(g)[0])
+
+    def test_no_else(self):
+        for x, count in ((1, 1), (10, 1)):
+            g = self._kg(cf_wf_no_else, x=x)
+            self.assertEqual(self._same_as_count(g), count)
+            self.assertTrue(onto.validate_values(g)[0])
+
+    def test_while(self):
+        no_iteration = self._kg(cf_wf_while, x=10)
+        iterations = self._kg(cf_wf_while, x=1)
+        for g in (no_iteration, iterations):
+            self.assertIn((onto.SNS.while_node, RDF.type, OWL.Class), g)
+            self.assertTrue(onto.validate_values(g)[0])
+        self.assertGreater(
+            self._same_as_count(iterations), self._same_as_count(no_iteration)
+        )
+
+    def test_unexecuted(self):
+        for wf in (cf_wf_if, cf_wf_no_else, cf_wf_while):
+            g = onto.get_knowledge_graph(wf.flowrep_recipe, prefix="W")
+            self.assertTrue(onto.validate_values(g)[0])
+
+
 if __name__ == "__main__":
     unittest.main()
