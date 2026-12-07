@@ -106,11 +106,6 @@ _NODE_TYPE_CLASSES: dict[str, URIRef] = {
     "body": SNS.body_node,
 }
 
-_CONTROL_FLOW_PARTS: dict[URIRef, tuple[URIRef, ...]] = {
-    SNS.if_else_node: (SNS.condition_node, SNS.if_node, SNS.else_node),
-    SNS.while_node: (SNS.condition_node, SNS.body_node),
-}
-
 ud = UnitsDict()
 
 TripleList: TypeAlias = list[
@@ -1151,35 +1146,8 @@ def _parse_global_io(
     return g
 
 
-def _control_flow_classes_to_graph(G: SemantikonRecipeGraph) -> Graph:
-    """
-    Define the classes of the flow control nodes present in the graph: an
-    if/else node has a condition, an if and an else node, and a while node has
-    a condition and a body node; all of them are workflow nodes.
-    """
-    g = _get_bound_graph()
-    used = {
-        _NODE_TYPE_CLASSES[data["type"]]
-        for _, data in G.nodes.data()
-        if data.get("type") in _NODE_TYPE_CLASSES
-    }
-    for cls, parts in _CONTROL_FLOW_PARTS.items():
-        if cls not in used:
-            continue
-        g.add((cls, RDF.type, OWL.Class))
-        g.add((cls, RDFS.subClassOf, SNS.workflow_node))
-        for part in parts:
-            g.add((part, RDF.type, OWL.Class))
-            g.add((part, RDFS.subClassOf, SNS.workflow_node))
-            if part != SNS.else_node:
-                g += _to_owl_restriction(cls, SNS.has_part, part)
-    return g
-
-
 def _nx_to_kg(G: SemantikonRecipeGraph | SemantikonInstanceGraph, t_box: bool) -> Graph:
     g = _get_bound_graph()
-    if t_box:
-        g += _control_flow_classes_to_graph(G.recipe_graph)
     for node_name, data in G.nodes.data():
         data = G.get_data(node_name)
         if t_box:

@@ -1471,13 +1471,16 @@ class TestControlFlow(unittest.TestCase):
     def _same_as_count(self, g):
         return len(list(g.triples((None, OWL.sameAs, None))))
 
-    def test_class_definitions(self):
+    def test_shared_class_references(self):
         g = self._kg(cf_wf_if, x=1)
-        for cls in (onto.SNS.condition_node, onto.SNS.if_node, onto.SNS.else_node):
-            self.assertIn((cls, RDFS.subClassOf, onto.SNS.workflow_node), g)
-        self.assertIn(
-            (onto.SNS.if_else_node, RDFS.subClassOf, onto.SNS.workflow_node), g
-        )
+        for cls in (
+            onto.SNS.if_else_node,
+            onto.SNS.condition_node,
+            onto.SNS.if_node,
+            onto.SNS.else_node,
+        ):
+            self.assertEqual(list(g.predicate_objects(cls)), [])
+            self.assertTrue(list(g.subjects(RDFS.subClassOf, cls)))
         self.assertEqual(
             len(list(g.subjects(RDFS.subClassOf, onto.SNS.if_else_node))), 1
         )
@@ -1500,7 +1503,13 @@ class TestControlFlow(unittest.TestCase):
         no_iteration = self._kg(cf_wf_while, x=10)
         iterations = self._kg(cf_wf_while, x=1)
         for g in (no_iteration, iterations):
-            self.assertIn((onto.SNS.while_node, RDF.type, OWL.Class), g)
+            for cls in (
+                onto.SNS.while_node,
+                onto.SNS.condition_node,
+                onto.SNS.body_node,
+            ):
+                self.assertEqual(list(g.predicate_objects(cls)), [])
+                self.assertTrue(list(g.subjects(RDFS.subClassOf, cls)))
             self.assertTrue(onto.validate_values(g)[0])
         self.assertGreater(
             self._same_as_count(iterations), self._same_as_count(no_iteration)
