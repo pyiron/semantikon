@@ -1436,6 +1436,11 @@ def cf_body(x):
     return x + 2
 
 
+@fr.atomic
+def cf_after(x):
+    return x * 2
+
+
 @fr.workflow
 def cf_wf_if(x):
     y = cf_f(x)
@@ -1443,7 +1448,8 @@ def cf_wf_if(x):
         z = cf_f(y)
     else:
         z = cf_body(y)
-    return z
+    result = cf_after(z)
+    return result
 
 
 @fr.workflow
@@ -1451,7 +1457,8 @@ def cf_wf_no_else(x):
     y = cf_f(x)
     if cf_cond(y):
         y = cf_body(y)
-    return y
+    result = cf_after(y)
+    return result
 
 
 @fr.workflow
@@ -1459,7 +1466,8 @@ def cf_wf_while(x):
     y = cf_f(x)
     while cf_cond(y):
         y = cf_body(y)
-    return y
+    result = cf_after(y)
+    return result
 
 
 class TestControlFlow(unittest.TestCase):
@@ -1470,6 +1478,28 @@ class TestControlFlow(unittest.TestCase):
 
     def _same_as_count(self, g):
         return len(list(g.triples((None, OWL.sameAs, None))))
+
+    def _assert_downstream(self, g, wf, control, port, input_value, output_value):
+        prefix = f"W_{wf.__name__}"
+
+        def instance(name):
+            nodes = list(g.subjects(RDF.type, onto.BASE[f"{prefix}-{name}"]))
+            self.assertEqual(len(nodes), 1, name)
+            return nodes[0]
+
+        control_output = instance(f"{control}_0-outputs-{port}")
+        downstream_input = instance("cf_after_0-inputs-x")
+        downstream_output = instance("cf_after_0-outputs-output")
+        workflow_output = instance("outputs-result")
+        control_data = g.value(control_output, onto.SNS.has_participant)
+        result_data = g.value(downstream_output, onto.SNS.has_participant)
+        self.assertIsNotNone(control_data)
+        self.assertIsNotNone(result_data)
+        self.assertIn((downstream_input, onto.SNS.has_participant, control_data), g)
+        self.assertIn((control_data, onto.SNS.has_value, Literal(input_value)), g)
+        self.assertTrue(list(g.objects(control_data, OWL.sameAs)))
+        self.assertIn((workflow_output, onto.SNS.has_participant, result_data), g)
+        self.assertIn((result_data, onto.SNS.has_value, Literal(output_value)), g)
 
     def test_shared_class_references(self):
         g = self._kg(cf_wf_if, x=1)
@@ -1488,20 +1518,30 @@ class TestControlFlow(unittest.TestCase):
         self.assertNotIn((onto.SNS.while_node, RDF.type, OWL.Class), g)
 
     def test_if_else(self):
-        for x in (1, 10):
+        for x, input_value, output_value in ((1, 3, 6), (10, 13, 26)):
             g = self._kg(cf_wf_if, x=x)
             self.assertEqual(self._same_as_count(g), 1)
+            self._assert_downstream(g, cf_wf_if, "if", "z", input_value, output_value)
             self.assertTrue(onto.validate_values(g)[0])
 
     def test_no_else(self):
-        for x, count in ((1, 1), (10, 1)):
-            g = self._kg(cf_wf_no_else, x=x)
-            self.assertEqual(self._same_as_count(g), count)
-            self.assertTrue(onto.validate_values(g)[0])
+        g = self._kg(cf_wf_no_else, x=1)
+        self.assertEqual(self._same_as_count(g), 1)
+        self._assert_downstream(g, cf_wf_no_else, "if", "y", 4, 8)
+        self.assertTrue(onto.validate_values(g)[0])
+
+    @unittest.expectedFailure
+    def test_no_else_skipped(self):
+        # flowrep does not currently pass the original value through a skipped if.
+        g = self._kg(cf_wf_no_else, x=10)
+        self._assert_downstream(g, cf_wf_no_else, "if", "y", 11, 22)
+        self.assertTrue(onto.validate_values(g)[0])
 
     def test_while(self):
         no_iteration = self._kg(cf_wf_while, x=10)
         iterations = self._kg(cf_wf_while, x=1)
+        self._assert_downstream(no_iteration, cf_wf_while, "while", "y", 11, 22)
+        self._assert_downstream(iterations, cf_wf_while, "while", "y", 6, 12)
         for g in (no_iteration, iterations):
             for cls in (
                 onto.SNS.while_node,
