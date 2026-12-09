@@ -39,6 +39,9 @@ authors = [
     { name = "Sam Waseda", email = "waseda@mpie.de" },
 ]
 
+[project.optional-dependencies]
+visualization = ["plotly==6.9.0", "anywidget==0.11.0"]
+
 [project.license]
 file = "LICENSE"
 

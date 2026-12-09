@@ -84,6 +84,23 @@ graph TD
 
 This is only the first insight into the knowledge graph. You can find the details in the [notebook](../notebooks/knowledge_graph.ipynb) in the `notebooks` folder.
 
+### Visualizing executions
+
+Install the notebook visualization dependencies with
+`pip install 'semantikon[visualization]'`. In a Jupyter notebook:
+
+```python
+from semantikon import get_knowledge_graph, visualize_instance
+
+graph = get_knowledge_graph(execution)  # execution is a workflow's .run(...) result
+visualize_instance(graph)
+```
+
+Click a node to expand or collapse its outgoing relationships; hover over an
+arrow to see its predicates. Green nodes are expanded. The widget needs a live
+kernel and works with graphs containing an A-box, with or without the T-box.
+Use `visualize_recipe` for the existing static recipe view.
+
 ### Side tour: unit conversion with `pint`
 
 This part has nothing to do with the knowledge graph, but `semantikon` provides a way to interpret the types of inputs and outputs of a function via a decorator, in order to check consistency of the types and to convert them if necessary. Currently, `semantikon` provides an interpreter for `pint.UnitRegistry` objects. The interpreter is applied in the following way:
