@@ -95,7 +95,7 @@ class UnitsDict:
     @cached_property
     def _base_units(self) -> dict[str, list[str]]:
         data = defaultdict(list)
-        for key in self._units_dict.keys():
+        for key in self._units_dict:
             try:
                 data[
                     str(self._ureg.parse_expression(key.lower()).to_base_units().units)

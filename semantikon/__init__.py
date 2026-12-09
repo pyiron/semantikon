@@ -23,11 +23,11 @@ from semantikon.api import (
 
 __all__ = [
     "SemantikonURI",
-    "semantikon_dataclass",
     "get_knowledge_graph",
     "meta",
     "query_io_completer",
     "request_values",
+    "semantikon_dataclass",
     "u",
     "validate_values",
     "visualize_instance",

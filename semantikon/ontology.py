@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import string
 from collections import defaultdict
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, is_dataclass
 from functools import cache, cached_property
 from hashlib import sha256
-from typing import Any, Callable, Dict, Iterable, TypeAlias, cast
+from typing import Any, TypeAlias, cast
 
 import networkx as nx
 from flowrep.workflow import get_hashed_node_dict
@@ -175,7 +177,7 @@ class SemantikonDiGraph(nx.DiGraph):
             if "value" in data and "hash" in data:
                 del data["value"]
 
-    def get_hash_dict(self) -> Dict[str, str]:
+    def get_hash_dict(self) -> dict[str, str]:
         """
         Get a dictionary mapping node names to their hash values.
 
@@ -408,7 +410,7 @@ def _function_to_graph(
                 arg_name = arg["arg"]
             else:
                 arg_name = f"output_{ii}"
-            arg_node = BNode("_".join([f_node, io, arg_name]))
+            arg_node = BNode(f"{f_node}_{io}_{arg_name}")
             if io == "input":
                 g.add((arg_node, RDF.type, SNS.input_specification))
             else:
@@ -491,7 +493,7 @@ def _input_is_connected(io: str, G: SemantikonDiGraph) -> bool:
 
 
 def _detect_io_from_str(G: SemantikonDiGraph, seeked_io: str, ref_io: str) -> str:
-    assert seeked_io.startswith("inputs") or seeked_io.startswith("outputs")
+    assert seeked_io.startswith(("inputs", "outputs"))
     main_node = ref_io.replace(".", "-").split("-outputs-")[0].split("-inputs-")[0]
     candidate = (
         G.predecessors(main_node) if "inputs" in seeked_io else G.successors(main_node)
@@ -1082,8 +1084,7 @@ def extract_dataclass(
 def _get_successor_nodes(G, node_name):
     for out in G.successors(node_name):
         for inp in G.successors(out):
-            for node in G.successors(inp):
-                yield node
+            yield from G.successors(inp)
 
 
 class _WorkflowGraphSerializer:
@@ -1405,12 +1406,12 @@ def owl_restrictions_to_shacl(
 
 class TrieNode:
     def __init__(self):
-        self.children: Dict[str, "TrieNode"] = {}
+        self.children: dict[str, TrieNode] = {}
         self.terminal = False
 
 
 class _Node:
-    __slots__ = ("_node", "_path", "_graph")
+    __slots__ = ("_graph", "_node", "_path")
 
     def __init__(self, node: TrieNode, path: Iterable[str], graph: Graph):
         self._node = node
@@ -1451,7 +1452,7 @@ class _Node:
         return BASE["-".join(self._path)]
 
     def __and__(self, other: _Node | URIRef | _QueryHolder) -> _QueryHolder:
-        if isinstance(other, _Node) or isinstance(other, URIRef):
+        if isinstance(other, (_Node, URIRef)):
             nodes = [self, other]
         else:
             assert isinstance(other, _QueryHolder)
@@ -1539,7 +1540,7 @@ class _QueryHolder:
         ]
 
     def __and__(self, other: _Node | URIRef | _QueryHolder) -> _QueryHolder:
-        if isinstance(other, _Node) or isinstance(other, URIRef):
+        if isinstance(other, (_Node, URIRef)):
             nodes = self._nodes + [other]
         else:
             assert isinstance(other, _QueryHolder)
@@ -1665,7 +1666,7 @@ class SparqlWriter:
             if isinstance(arg, _Node):
                 arg = arg.value()
             while self._is_io_port(arg):
-                arg = list(self.G.successors(arg))[0]
+                arg = next(iter(self.G.successors(arg)))
             data_nodes.append(arg)
             value_node = self._to_qname(data_nodes[-1] + "_value")
             hash_node = self._to_qname(data_nodes[-1] + "_hash")
@@ -1706,7 +1707,7 @@ class SparqlWriter:
             for node in data_nodes:
                 path = nx.shortest_path(self.G, head_node, node)
                 assert len(path) > 1
-                for u, v in zip(path[:-1], path[1:]):
+                for u, v in itertools.pairwise(path):
                     if not self.G.has_edge(u, v):
                         u, v = v, u
                     G.add_edge(

@@ -1,8 +1,8 @@
 import abc
 import dataclasses
 import functools
-from collections.abc import Iterable, MutableMapping
-from typing import Any, Callable, Generic, Iterator, TypeAlias, TypeVar, Union
+from collections.abc import Callable, Iterable, Iterator, MutableMapping
+from typing import Any, Generic, TypeAlias, TypeVar
 
 import typeguard
 from rdflib import URIRef
@@ -52,7 +52,7 @@ class _VariadicDataclass(_HasToDictionary):
         return cls(**kwargs)
 
 
-URIType: TypeAlias = Union[URIRef, str, None]
+URIType: TypeAlias = URIRef | str | None
 TripleType: TypeAlias = tuple[URIType, str, URIType] | tuple[str, str]
 TriplesLike: TypeAlias = tuple[TripleType, ...] | TripleType
 RestrictionClause: TypeAlias = tuple[str, str]

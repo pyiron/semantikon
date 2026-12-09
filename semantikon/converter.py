@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Max-Planck-Institut für Eisenforschung GmbH - Computational Materials Design (CM) Department
 # Distributed under the terms of "New BSD License", see the LICENSE file.
 
@@ -9,13 +8,13 @@ import string
 import sys
 import textwrap
 import warnings
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import update_wrapper, wraps
 from typing import (
     Annotated,
     Any,
-    Callable,
     Generic,
     TypeVar,
     get_args,
@@ -140,7 +139,7 @@ def extract_undefined_name(error_message: str) -> str:
     if match:
         return match.group(1)
     raise ValueError(
-        "No undefined name found in the error message: {}".format(error_message)
+        f"No undefined name found in the error message: {error_message}"
     )
 
 
@@ -214,7 +213,7 @@ def get_return_expressions(
         return ret_list[0]
     elif (
         all(isinstance(exp, tuple) for exp in ret_list)
-        and len(set(len(r) for r in ret_list)) == 1
+        and len({len(r) for r in ret_list}) == 1
         and separate_tuple
         and not strict
     ):
@@ -333,7 +332,7 @@ def _get_converter(func: Callable) -> Callable | None:
             args.append(value.get("units", None))
         else:
             args.append(None)
-    if any([arg is not None for arg in args]):
+    if any(arg is not None for arg in args):
         return _parse_wrap_args(args)
     else:
         return None
@@ -362,10 +361,8 @@ def _is_dimensionless(output: Quantity | tuple[Quantity, ...] | None) -> bool:
     if output is None:
         return True
     if isinstance(output, tuple):
-        return all([_is_dimensionless(oo) for oo in output])
-    if output.to_base_units().magnitude == 1.0 and output.dimensionless:
-        return True
-    return False
+        return all(_is_dimensionless(oo) for oo in output)
+    return bool(output.to_base_units().magnitude == 1.0 and output.dimensionless)
 
 
 def units(func: Callable) -> Callable:
@@ -470,7 +467,7 @@ def semantikon_dataclass(cls: type) -> type:
             setattr(cls, key, value)  # Append type hints to attributes
     except AttributeError:
         pass
-    setattr(cls, "_is_semantikon_class", True)
+    cls._is_semantikon_class = True
     return cls
 
 

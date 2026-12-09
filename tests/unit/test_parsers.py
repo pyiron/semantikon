@@ -240,11 +240,10 @@ class TestParser(unittest.TestCase):
 
         with mock.patch(
             "semantikon.converter.get_return_expressions", return_value=123
+        ), self.assertRaises(
+            TypeError, msg="expected None, a string, or a tuple of strings"
         ):
-            with self.assertRaises(
-                TypeError, msg="expected None, a string, or a tuple of strings"
-            ):
-                get_return_labels(f)
+            get_return_labels(f)
 
     def test_use_default(self):
 

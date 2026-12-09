@@ -3,7 +3,8 @@ import dataclasses
 import inspect
 import keyword
 from collections import Counter
-from typing import Any, Callable, Iterable, cast, get_args, get_origin
+from collections.abc import Callable, Iterable
+from typing import Any, cast, get_args, get_origin
 
 from flowrep import workflow as fwf
 
