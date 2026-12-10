@@ -93,6 +93,7 @@ class SNS:
     while_node: URIRef = BASE["WhileNode"]
     body_node: URIRef = BASE["BodyNode"]
     has_possible_part: URIRef = BASE["hasPossiblePart"]
+    parameter_position: URIRef = BASE["parameterPosition"]
 
 
 _NODE_TYPE_CLASSES: dict[str, URIRef] = {
@@ -1020,9 +1021,10 @@ def _wf_io_to_graph(
         g.add((node, RDFS.label, Literal(str(node_name))))
         g.add((node, RDFS.subClassOf, io_assignment))
         if "function" not in G.get_data(node_name.node):
-            # Without function metadata this is the only record of the port order
-            # (for distributors, the position in the zipped ports)
-            g.add((node, SNS.has_parameter_position, Literal(data["position"])))
+            # Recipe order is class metadata; the PMD datatype property would
+            # also make the class IRI an individual.
+            g.add((SNS.parameter_position, RDF.type, OWL.AnnotationProperty))
+            g.add((node, SNS.parameter_position, Literal(data["position"])))
         g.add((data_node, RDFS.subClassOf, SNS.value_specification))
         if "hash" in data:
             g += _to_owl_restriction(data_node, SNS.denoted_by, SNS.identifier)

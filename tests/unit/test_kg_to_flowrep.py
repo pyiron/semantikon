@@ -354,6 +354,16 @@ class TestKgToFlowrep(unittest.TestCase):
                     graph = get_knowledge_graph(source, prefix="W")
                     self.assertEqual(kg2recipe(graph), recipe)
 
+    def test_for_each_round_trip_with_legacy_positions(self):
+        recipe = zipped_loop.flowrep_recipe
+        graph = get_knowledge_graph(recipe, prefix="W")
+        positions = list(graph.subject_objects(onto.SNS.parameter_position))
+        self.assertTrue(positions)
+        for cls, position in positions:
+            graph.remove((cls, onto.SNS.parameter_position, position))
+            graph.add((cls, onto.SNS.has_parameter_position, position))
+        self.assertEqual(kg2recipe(graph), recipe)
+
     def test_multiple_nested_ports_raise(self):
         with self.assertRaises(NotImplementedError):
             get_knowledge_graph(nested_loop.flowrep_recipe, prefix="W")

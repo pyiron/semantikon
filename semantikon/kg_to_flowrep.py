@@ -644,7 +644,9 @@ def _append_loop_metadata_to_graph(graph: Graph, workflow_graph: nx.DiGraph) -> 
             if (node, RDFS.subClassOf, cls) in graph:
                 workflow_graph.nodes[node]["type"] = node_type
         if "position" not in workflow_graph.nodes[node]:
-            position = graph.value(node, SNS.has_parameter_position)
+            position = graph.value(node, SNS.parameter_position)
+            if position is None:
+                position = graph.value(node, SNS.has_parameter_position)
             if position is not None:
                 workflow_graph.nodes[node]["position"] = position.toPython()
 

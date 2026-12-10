@@ -1550,6 +1550,29 @@ class TestControlFlow(unittest.TestCase):
             self.assertIn(g.value(output_data, OWL.sameAs), sources)
             self.assertFalse(list(g.triples((None, RDFS.subClassOf, None))))
 
+    def test_control_flow_port_positions_are_class_annotations(self):
+        for wf, control in ((cf_wf_if, "if_0"), (cf_wf_while, "while_0")):
+            data = fr.wfms.run_recipe(wf.flowrep_recipe, x=1)
+            graph = onto.get_knowledge_graph(data, prefix="W")
+            for direction, port in (
+                ("inputs", "y"),
+                ("outputs", "z" if wf is cf_wf_if else "y"),
+            ):
+                body = "body_0" if wf is cf_wf_if else "body"
+                cls = onto.BASE[
+                    f"W_{wf.__name__}-{control}-{body}-{direction}-{port}"
+                ]
+                self.assertIn((cls, RDF.type, OWL.Class), graph)
+                self.assertIsNone(graph.value(cls, onto.SNS.has_parameter_position))
+                self.assertIn((cls, onto.SNS.parameter_position, Literal(0)), graph)
+                self.assertIn(
+                    (onto.SNS.parameter_position, RDF.type, OWL.AnnotationProperty),
+                    graph,
+                )
+                instances = list(graph.subjects(RDF.type, cls))
+                self.assertTrue(instances)
+                self.assertNotIn(cls, instances)
+
     def _assert_downstream(self, g, wf, control, port, input_value, output_value):
         prefix = f"W_{wf.__name__}"
 
