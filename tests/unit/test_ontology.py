@@ -1479,6 +1479,77 @@ class TestControlFlow(unittest.TestCase):
     def _same_as_count(self, g):
         return len(list(g.triples((None, OWL.sameAs, None))))
 
+    def _instances_of_kind(self, g, kind):
+        classes = list(g.subjects(RDFS.subClassOf, kind))
+        self.assertEqual(len(classes), 1)
+        return list(g.subjects(RDF.type, classes[0]))
+
+    def test_recipe_does_not_depend_on_execution(self):
+        for wf in (cf_wf_if, cf_wf_no_else, cf_wf_while):
+            recipe = onto.get_knowledge_graph(wf.flowrep_recipe, include_a_box=False)
+            for x in ((1,) if wf is cf_wf_no_else else (1, 10)):
+                data = fr.wfms.run_recipe(wf.flowrep_recipe, x=x)
+                executed = onto.get_knowledge_graph(data, include_a_box=False)
+                self.assertTrue(compare.isomorphic(recipe, executed), (wf, x))
+
+            control_kind = (
+                onto.SNS.while_node if wf is cf_wf_while else onto.SNS.if_else_node
+            )
+            parent = next(recipe.subjects(RDFS.subClassOf, control_kind))
+            parts = list(recipe.objects(parent, onto.SNS.has_possible_part))
+            self.assertGreaterEqual(len(parts), 2)
+            self.assertIn(
+                (onto.SNS.has_possible_part, RDF.type, OWL.AnnotationProperty), recipe
+            )
+            for restriction in recipe.objects(parent, RDFS.subClassOf):
+                if (restriction, OWL.onProperty, onto.SNS.has_part) in recipe:
+                    self.assertNotIn(
+                        recipe.value(restriction, OWL.someValuesFrom), parts
+                    )
+
+    def test_only_executed_control_parts_are_instances(self):
+        for x, if_count, else_count in ((1, 1, 0), (10, 0, 1)):
+            g = self._kg(cf_wf_if, x=x)
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.condition_node)), 1
+            )
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.if_node)), if_count
+            )
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.else_node)), else_count
+            )
+        for x, condition_count, body_count in ((1, 3, 2), (10, 1, 0)):
+            g = self._kg(cf_wf_while, x=x)
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.condition_node)),
+                condition_count,
+            )
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.body_node)), body_count
+            )
+
+    def test_selected_source_in_abox_only(self):
+        examples = (
+            (cf_wf_if, 1, "if_0-outputs-z", "if_0-body_0-outputs-z"),
+            (cf_wf_if, 10, "if_0-outputs-z", "if_0-else_body-outputs-z"),
+            (cf_wf_while, 1, "while_0-outputs-y", "while_0-body-outputs-y"),
+            (cf_wf_while, 10, "while_0-outputs-y", "while_0-inputs-y"),
+        )
+        for wf, x, output, source in examples:
+            data = fr.wfms.run_recipe(wf.flowrep_recipe, x=x)
+            g = onto.get_knowledge_graph(data, prefix="W", include_t_box=False)
+            prefix = f"W_{wf.__name__}-"
+            output_port = next(g.subjects(RDF.type, onto.BASE[prefix + output]))
+            output_data = g.value(output_port, onto.SNS.has_participant)
+            sources = {
+                g.value(port, onto.SNS.has_participant)
+                for port in g.subjects(RDF.type, onto.BASE[prefix + source])
+            }
+            self.assertEqual(len(list(g.objects(output_data, OWL.sameAs))), 1)
+            self.assertIn(g.value(output_data, OWL.sameAs), sources)
+            self.assertFalse(list(g.triples((None, RDFS.subClassOf, None))))
+
     def _assert_downstream(self, g, wf, control, port, input_value, output_value):
         prefix = f"W_{wf.__name__}"
 
@@ -1559,6 +1630,14 @@ class TestControlFlow(unittest.TestCase):
         for wf in (cf_wf_if, cf_wf_no_else, cf_wf_while):
             g = onto.get_knowledge_graph(wf.flowrep_recipe, prefix="W")
             self.assertTrue(onto.validate_values(g)[0])
+            for kind in (
+                onto.SNS.condition_node,
+                onto.SNS.if_node,
+                onto.SNS.else_node,
+                onto.SNS.body_node,
+            ):
+                for cls in g.subjects(RDFS.subClassOf, kind):
+                    self.assertFalse(list(g.subjects(RDF.type, cls)))
 
 
 if __name__ == "__main__":

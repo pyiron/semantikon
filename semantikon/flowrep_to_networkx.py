@@ -891,8 +891,8 @@ class _GraphBuilder:
 
         The T-Box holds all the nodes of the recipe. The A-Box holds the nodes
         which were run: each (numbered) iteration of a while node has its own
-        condition and body, and a node which has not been executed is
-        represented by one instance of each node of the recipe.
+        condition and, when true, body. No branch instances are emitted before
+        execution.
 
         Args:
             node_data: The flow control node.
@@ -910,8 +910,16 @@ class _GraphBuilder:
             data = fr.retrospective.datastructures.recipe2data(recipe)
             a_node = ANode(name=label, owner=a_name)
             self._add_body(data, Node(name=label, owner=r_name), a_node, node_type)
-            if not executed:
-                instances[label] = (label, a_node, data)
+        self.A.remove_nodes_from(
+            [
+                n
+                for n in self.A.nodes
+                if any(
+                    _descends_from(n, ANode(name=label, owner=a_name))
+                    for label in branches
+                )
+            ]
+        )
         if executed:
             run = {
                 (
@@ -927,16 +935,6 @@ class _GraphBuilder:
                         f"Unexpected node {label!r} in {r_name}; expected"
                         f" nodes: {list(branches)}"
                     )
-            self.A.remove_nodes_from(
-                [
-                    n
-                    for n in self.A.nodes
-                    if any(
-                        _descends_from(n, ANode(name=label, owner=a_name))
-                        for label in run
-                    )
-                ]
-            )
             for data_label, data in node_data.nodes.items():
                 label, counter = (
                     data_label.rsplit("_", 1)
@@ -951,16 +949,6 @@ class _GraphBuilder:
                     branches[label][1],
                 )
                 instances[data_label] = (label, a_node, data)
-            for label in (
-                branches.keys() - run
-                if isinstance(node_data, fr.schemas.IfData)
-                else ()
-            ):
-                instances[label] = (
-                    label,
-                    ANode(name=label, owner=a_name),
-                    fr.retrospective.datastructures.recipe2data(branches[label][0]),
-                )
         a_inputs = {
             key: _a_port_resolver(AInput, a_node)
             for key, (_, a_node, _) in instances.items()
@@ -980,16 +968,13 @@ class _GraphBuilder:
         passes_through: bool,
     ) -> None:
         """
-        A-Box edges of an if/else or a while node. The ones from the inputs of
-        the node follow the recipe, whether or not it was executed; the other
-        ones follow the recorded edges.
+        A-Box edges of an if/else or a while node follow the recorded execution.
 
         If ``passes_through`` is True, an output which is not sourced from any
         node takes the input with the same label.
         """
         recipe = node_data.recipe
-        input_edges = node_data.input_edges if node_data.nodes else recipe.input_edges
-        for target, source in input_edges.items():
+        for target, source in node_data.input_edges.items():
             self.A.add_edge(
                 AInput(node=a_name, port=source.port),
                 a_inputs[target.node](target.port),

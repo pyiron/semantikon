@@ -92,6 +92,7 @@ class SNS:
     else_node: URIRef = BASE["ElseNode"]
     while_node: URIRef = BASE["WhileNode"]
     body_node: URIRef = BASE["BodyNode"]
+    has_possible_part: URIRef = BASE["hasPossiblePart"]
 
 
 _NODE_TYPE_CLASSES: dict[str, URIRef] = {
@@ -332,6 +333,10 @@ def get_knowledge_graph(
 ) -> Graph:
     """
     Generate RDF graph from workflow information
+
+    Conditional and loop parts are linked to their recipe class with the
+    ``hasPossiblePart`` annotation rather than an existential ``has_part``
+    restriction. Executed parts are linked to their instance with ``has_part``.
 
     Args:
         wf_dict (fr.schemas.DagData|fr.schemas.WorkflowRecipe): ``flowrep``
@@ -616,11 +621,12 @@ def _wf_node_to_graph(
         g.add((node, RDFS.label, Literal(str(node_name))))
         g.add((node, SNS.local_identifier, Literal(node_name.name)))
         if node_name.owner:
-            g += _to_owl_restriction(
-                BASE[G.t_ns + node_name.owner],
-                SNS.has_part,
-                node,
-            )
+            parent = BASE[G.t_ns + node_name.owner]
+            if _is_conditional_part(G, node_name):
+                g.add((SNS.has_possible_part, RDF.type, OWL.AnnotationProperty))
+                g.add((parent, SNS.has_possible_part, node))
+            else:
+                g += _to_owl_restriction(parent, SNS.has_part, node)
     else:
         node = BASE[G.a_ns + node_name]
         g.add((node, RDF.type, BASE[G.t_ns + G.recipe_of(node_name)]))
