@@ -9,9 +9,15 @@ except importlib.metadata.PackageNotFoundError:
 
 
 from semantikon.api import (
+    FunctionMetadata,
     SemantikonURI,
+    TypeMetadata,
+    annotation_to_type_hint,
+    annotation_to_type_metadata,
     get_knowledge_graph,
+    kg2recipe,
     meta,
+    parse_metadata,
     query_io_completer,
     request_values,
     semantikon_dataclass,
@@ -22,9 +28,15 @@ from semantikon.api import (
 )
 
 __all__ = [
+    "FunctionMetadata",
     "SemantikonURI",
+    "TypeMetadata",
+    "annotation_to_type_hint",
+    "annotation_to_type_metadata",
     "get_knowledge_graph",
+    "kg2recipe",
     "meta",
+    "parse_metadata",
     "query_io_completer",
     "request_values",
     "semantikon_dataclass",

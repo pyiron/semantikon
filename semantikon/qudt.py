@@ -1,9 +1,12 @@
 import os
+import re
 from collections import defaultdict
 from functools import cached_property
+from tokenize import TokenError
 
 import requests
 from pint import UnitRegistry
+from pint.errors import PintError
 from rdflib import RDFS, Graph, URIRef, term
 
 
@@ -37,7 +40,7 @@ def download_data(version: str | None = None, store_data: bool = False) -> Graph
         The graph containing the QUDT data.
     """
     if version is None:
-        version = "3.1.0"
+        version = "3.5.0"
     data = requests.get(f"https://qudt.org/{version}/vocab/unit", timeout=300).text
     graph = Graph()
     graph.parse(data=data, format="ttl")
@@ -100,8 +103,8 @@ class UnitsDict:
                 data[
                     str(self._ureg.parse_expression(key.lower()).to_base_units().units)
                 ].append(key)
-            except Exception:
-                pass
+            except (AssertionError, PintError, TokenError, AttributeError):
+                continue
         return data
 
     def __getitem__(self, key: str) -> term.Node | None:
@@ -153,18 +156,20 @@ def get_units_dict(graph: Graph) -> dict[str, term.Node]:
     units_dict : dict
         A dictionary mapping unit names to their URIs.
     """
-    ureg = UnitRegistry()
-    units_dict = {}
+    ureg: UnitRegistry = UnitRegistry()
+    units_dict: dict[str, term.Node] = {}
     for uri, tag in graph.subject_objects(None):
         units_dict[str(tag)] = uri
-        tag = str(tag).replace("electron volt", "electron_volt")
+        tag_str: str = re.sub(r"(?<=[a-zA-Z]) (?=[a-zA-Z])", "_", str(tag))
         for _ in range(2):
             try:
                 # this is safe and works for both Quantity and Unit
-                tag = str(ureg[tag].units)
-                if tag not in units_dict or len(str(uri)) < len(str(units_dict[tag])):
-                    units_dict[tag] = uri
-            except Exception:
-                pass
-            tag = str(tag).lower()
+                tag_str = str(ureg.parse_expression(tag_str).units)
+                if tag_str not in units_dict or len(str(uri)) < len(
+                    str(units_dict[tag_str])
+                ):
+                    units_dict[tag_str] = uri
+            except (AssertionError, PintError, TokenError, AttributeError):
+                continue
+            tag_str = tag_str.lower()
     return units_dict

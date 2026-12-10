@@ -70,7 +70,7 @@ In the realm of the workflow management systems, there are well defined inputs a
 
 ```
 
-The `workflow` decorator from `semantikon.workflow` allows you to define a workflow that uses the above functions in semantikon. You can use any workflow management system that can export the workflow in the [`flowrep`](https://github.com/pyiron/flowrep)-format. Via `semantikon.get_knowledge_graph` you can extract a knowledge graph from the workflow. The knowledge graph schematically has the following structure:
+The `workflow` decorator from `flowrep.workflow` allows you to define a workflow that uses the above functions in semantikon. You can use any workflow management system that can export the workflow in the [`flowrep`](https://github.com/pyiron/flowrep)-format. Via `flowrep.workflow(semantikon.get_knowledge_graph)(my_kinetic_energy_workflow.flowrep_recipe)` you can extract a knowledge graph from the workflow. The knowledge graph schematically has the following structure:
 
 ```mermaid
 graph TD
@@ -92,7 +92,7 @@ Install the notebook visualization dependencies with
 ```python
 from semantikon import get_knowledge_graph, visualize_instance
 
-graph = get_knowledge_graph(execution)  # execution is a workflow's .run(...) result
+graph = get_knowledge_graph(execution)  # execution is a flowrep.tools.run_recipe(...) result
 visualize_instance(graph)
 ```
 
@@ -140,4 +140,4 @@ Regardless of whether type hints are provided, the interpreter acts only when th
 
 This project is licensed under the BSD 3-Clause License - see the [LICENSE](../LICENSE) file for details.
 
-Copyright (c) 2025, Max-Planck-Institut für Nachhaltige Materialien GmbH - Computational Materials Design (CM) Department
+Copyright (c) 2026, Max-Planck-Institut für Nachhaltige Materialien GmbH - Computational Materials Design (CM) Department

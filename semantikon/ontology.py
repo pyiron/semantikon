@@ -1,18 +1,16 @@
 from __future__ import annotations
 
 import copy
-import itertools
 import json
-import string
-from collections import defaultdict
-from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, is_dataclass
-from functools import cache, cached_property
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass, fields, is_dataclass
 from hashlib import sha256
+from pathlib import Path
 from typing import Any, TypeAlias, cast
 
-import networkx as nx
-from flowrep.workflow import get_hashed_node_dict
+import bagofholding
+import flowrep as fr
 from owlrl import DeductiveClosure, RDFS_Semantics
 from pyshacl import validate
 from rdflib import OWL, RDF, RDFS, BNode, Graph, Literal, Namespace, URIRef
@@ -24,15 +22,27 @@ from semantikon.converter import (
     meta_to_dict,
     parse_input_args,
     parse_output_args,
-    to_identifier,
 )
+from semantikon.flowrep_to_networkx import (
+    AIO,
+    AInput,
+    AOutput,
+    SemantikonDiGraph,
+    SemantikonInstanceGraph,
+    SemantikonRecipeGraph,
+    _get_graph_hash,
+    serialize_instance_to_networkx,
+)
+from semantikon.graph_nodes import IO, Input, Node, Output
 from semantikon.metadata import SemantikonURI
 from semantikon.qudt import UnitsDict
 
 IAO: Namespace = Namespace("http://purl.obolibrary.org/obo/IAO_")
+NFDI: Namespace = Namespace("https://nfdi.fiz-karlsruhe.de/ontology/NFDI_")
 QUDT: Namespace = Namespace("http://qudt.org/schema/qudt/")
 RO: Namespace = Namespace("http://purl.obolibrary.org/obo/RO_")
 BFO: Namespace = Namespace("http://purl.obolibrary.org/obo/BFO_")
+EDAM: Namespace = Namespace("http://edamontology.org/")
 OBI: Namespace = Namespace("http://purl.obolibrary.org/obo/OBI_")
 PMD: Namespace = Namespace("https://w3id.org/pmd/co/PMD_")
 SCHEMA: Namespace = Namespace("http://schema.org/")
@@ -44,40 +54,76 @@ BASE: Namespace = Namespace("http://pyiron.org/ontology/")
 class SNS:
     has_part: URIRef = BFO["0000051"]
     part_of: URIRef = BFO["0000050"]
-    participates_in: URIRef = RO["0000056"]
     has_participant: URIRef = RO["0000057"]
-    has_specified_input: URIRef = OBI["0000293"]
-    has_specified_output: URIRef = OBI["0000299"]
+    concretizes: URIRef = RO["0000059"]
     input_assignment: URIRef = PMD["0000066"]
     executes: URIRef = STATO["0000102"]
     output_assignment: URIRef = PMD["0000067"]
     precedes: URIRef = BFO["0000063"]
-    process: URIRef = BFO["0000015"]
+    workflow_node: URIRef = PMD["0000011"]
     continuant: URIRef = BFO["0000002"]
     value_specification: URIRef = OBI["0001933"]
     specifies_value_of: URIRef = OBI["0001927"]
     derives_from: URIRef = RO["0001000"]
-    software_method: URIRef = IAO["0000591"]
+    workflow_function: URIRef = PMD["0000010"]
     textual_entity: URIRef = IAO["0000300"]
     denoted_by: URIRef = IAO["0000235"]
     identifier: URIRef = IAO["0020000"]
     is_about: URIRef = IAO["0000136"]
-    input_specification: URIRef = BASE["input_specification"]
-    output_specification: URIRef = BASE["output_specification"]
-    has_parameter_specification: URIRef = BASE["has_parameter_specification"]
-    has_parameter_position: URIRef = BASE["has_parameter_position"]
-    has_default_literal_value: URIRef = BASE["has_default_literal_value"]
+    input_specification: URIRef = PMD["0000014"]
+    output_specification: URIRef = PMD["0000015"]
+    has_parameter_position: URIRef = PMD["0001857"]
+    has_default_literal_value: URIRef = PMD["0001877"]
     has_constraint: URIRef = BASE["has_constraint"]
+    has_value: URIRef = PMD["0000006"]
+    has_url: URIRef = NFDI["0001008"]
+    hdf5: URIRef = EDAM["format_3590"]
+    version_number: URIRef = IAO["0000129"]
+    import_path: URIRef = PMD["0000101"]
+    function_name: URIRef = PMD["0000100"]
+    file_data_item: URIRef = NFDI["0000027"]
+    local_identifier: URIRef = PMD["0000128"]
+    for_each_node: URIRef = PMD["0000160"]
+    distributor_node: URIRef = PMD["0000161"]
+    collector_node: URIRef = PMD["0000162"]
 
+
+_NODE_TYPE_CLASSES: dict[str, URIRef] = {
+    "for_each": SNS.for_each_node,
+    "distributor": SNS.distributor_node,
+    "collector": SNS.collector_node,
+}
 
 ud = UnitsDict()
 
-_triple_type: TypeAlias = list[
+TripleList: TypeAlias = list[
     tuple[IdentifiedNode | str | None, URIRef, IdentifiedNode | str | None]
 ]
 
 
-_rest_type: TypeAlias = tuple[tuple[URIRef, URIRef], ...]
+RestrictionTuple: TypeAlias = tuple[tuple[URIRef, URIRef], ...]
+
+
+def _constant_to_literal(value: fr.schemas.JSONABLE) -> Literal:
+    """
+    Represent a flowrep constant as an RDF literal.
+
+    Scalars become typed literals, so they stay queryable as numbers, booleans
+    and strings. ``None`` and containers have no XSD counterpart -- and rdflib
+    silently degrades them to their ``repr`` on serialization -- so they are
+    written as ``rdf:JSON``. flowrep guarantees constants are JSONable, so this
+    covers every legal value.
+    """
+    if value is None or isinstance(value, (list, dict)):
+        return Literal(json.dumps(value), datatype=RDF.JSON)
+    return Literal(value)
+
+
+def _literal_to_constant(literal: Literal) -> Any:
+    """Invert :func:`_constant_to_literal`."""
+    if literal.datatype == RDF.JSON:
+        return json.loads(str(literal))
+    return literal.toPython()
 
 
 def _units_to_uri(units: str | URIRef) -> URIRef:
@@ -85,111 +131,9 @@ def _units_to_uri(units: str | URIRef) -> URIRef:
         return units
     key = ud[units]
     if key is not None:
+        assert isinstance(key, URIRef)
         return key
     return URIRef(units)
-
-
-class SemantikonDiGraph(nx.DiGraph):
-    @cached_property
-    def t_ns(self):
-        h = (
-            "W" + _get_graph_hash(self, with_global_inputs=False)[:8]
-            if self.graph["prefix"] is None
-            else self.graph["prefix"]
-        )
-        return Namespace(BASE + h + "_")
-
-    @cached_property
-    def a_ns(self):
-        h = _get_graph_hash(self, with_global_inputs=True)
-        return Namespace(BASE + h + "_")
-
-    def get_a_node(self, node_name: str) -> BNode:
-        return BNode(self.a_ns[node_name])
-
-    @cache
-    def _get_data_node(self, io: str) -> str:
-        while True:
-            candidate = list(self.predecessors(io))
-            assert len(candidate) <= 1
-            if len(candidate) == 0 or self.nodes[candidate[0]]["step"] == "node":
-                return f"{io}_data"
-            io = candidate[0]
-
-    def append_hash(
-        self,
-        node: str,
-        hash_value: str,
-        label: str | None = None,
-    ):
-        """
-        Propagates a hash value through the descendants of a given node in a
-        directed graph.
-
-        This function iteratively traverses the descendants of the graph and
-        appends a hash value to each descendant node. The hash value is
-        updated based on the label of each node. Optionally, it can remove
-        specific data (e.g., "value") from the nodes.
-
-        Parameters:
-            node (str): The starting node from which the hash propagation begins.
-            hash_value (str): The initial hash value to propagate through the
-                descendants.
-            label (str | None, optional): A label to use for hash computation.
-                If not provided, the label is derived from the node's data
-                (e.g., "label" or "arg"). Defaults to None.
-
-        Notes:
-            - The function uses an iterative approach to avoid recursion,
-                making it suitable for graphs with deep hierarchies.
-            - The hash value for each node is updated in the format:
-                `parent_hash@child_label`.
-
-        """
-        # Use a stack to keep track of nodes to process
-        stack = [(node, hash_value, label)]
-
-        while stack:
-            current_node, current_hash, current_label = stack.pop()
-
-            for child in self.successors(current_node):
-                if self.nodes[child]["step"] == "node":
-                    continue
-
-                # Determine the label for this specific child
-                child_label = current_label
-                if child_label is None:
-                    child_label = self.nodes[child].get(
-                        "label", self.nodes[child]["arg"]
-                    )
-
-                # Update the hash for the child node
-                self.nodes[child]["hash"] = current_hash + f"@{child_label}"
-
-                # Add the child to the stack for further processing
-                stack.append((child, current_hash, child_label))
-
-    def remove_data(self):
-        """
-        Remove 'value' entries from all nodes in the graph.
-        """
-        for _, data in self.nodes.data():
-            if "value" in data and "hash" in data:
-                del data["value"]
-
-    def get_hash_dict(self) -> dict[str, str]:
-        """
-        Get a dictionary mapping node names to their hash values.
-
-        Returns:
-            Dict[str, str]: A dictionary where keys are node names and values
-                are their corresponding hash values.
-        """
-        hash_dict = {}
-        for _, data in self.nodes.data():
-            if "hash" in data and "value" in data:
-                hash_dict[data["hash"]] = data["value"]
-        return hash_dict
 
 
 def _inherit_properties(graph: Graph, n_max: int = 1000):
@@ -198,6 +142,9 @@ def _inherit_properties(graph: Graph, n_max: int = 1000):
     PREFIX rdf: <{RDF}>
     PREFIX owl: <{OWL}>
     PREFIX ro: <{RO}>
+    PREFIX pmdco: <{PMD}>
+    PREFIX obi: <{OBI}>
+    PREFIX sns: <{BASE}>
     INSERT {{
         ?subject ?p ?o .
     }}
@@ -206,9 +153,17 @@ def _inherit_properties(graph: Graph, n_max: int = 1000):
         ?target ?p ?o .
         FILTER(?p != ro:0001000)
         FILTER(?p != rdfs:label)
-        FILTER(?p != rdf:value)
+        FILTER(?p != pmdco:0000128)
+        FILTER(?p != pmdco:0000006)
         FILTER(?p != rdf:type)
         FILTER(?p != owl:sameAs)
+        FILTER(?p != obi:0001927)
+        FILTER(?p != sns:cancels)
+        FILTER NOT EXISTS {{
+            ?subject sns:cancels ?cancellation .
+            ?cancellation rdf:predicate ?p ; rdf:object ?cancelled .
+            FILTER(?o = ?cancelled || EXISTS {{ ?o rdf:type ?cancelled }})
+        }}
     }}
     """
     n = 0
@@ -245,7 +200,7 @@ def _extract_shacl_shapes(input_graph: Graph) -> Graph:
 
 
 def validate_values(
-    graph: Graph,
+    graph: Graph | dict | fr.schemas.DagData | fr.schemas.WorkflowRecipe,
     run_reasoner: bool = True,
     copy_graph: bool = True,
     strict_typing: bool = True,
@@ -254,7 +209,8 @@ def validate_values(
     Validate if all values required by restrictions are present in the graph
 
     Args:
-        graph (Graph): input RDF graph
+        graph (Graph|dict |fr.schemas.DagData|fr.schemas.WorkflowRecipe): input RDF graph, or
+            something coercible to one via ``get_knowledge_graph``.
         run_reasoner (bool): if True, run OWL RL reasoner before validation
         copy_graph (bool): if True, work on a copy of the graph. When the graph
             is not copied and reasoner is run, the input graph is modified by
@@ -266,6 +222,9 @@ def validate_values(
     Returns:
         (tuple): validation result and message from pyshacl
     """
+    if not isinstance(graph, Graph):
+        graph = get_knowledge_graph(graph)
+
     g = copy.deepcopy(graph) if copy_graph and run_reasoner else graph
     excluded = []
     if not strict_typing:
@@ -291,23 +250,81 @@ def _get_bound_graph(*args, **kwargs):
     graph.bind("pmdco", str(PMD))
     graph.bind("schema", str(SCHEMA))
     graph.bind("stato", str(STATO))
+    graph.bind("nfdi", str(NFDI))
+    graph.bind("edam", str(EDAM))
     return graph
 
 
+def _import_pmdco(pmdco_uri: str) -> Graph:
+    g = Graph()
+    bnode = BNode("import_pmdco")
+    g.add((bnode, RDF.type, OWL.Ontology))
+    g.add(
+        (
+            bnode,
+            OWL.imports,
+            URIRef(pmdco_uri),
+        )
+    )
+    return g
+
+
+def _remove_data(graph: Graph) -> Graph:
+    graph.update("""DELETE {
+            ?data_node pmdco:0000006 ?value .
+        }
+        WHERE {
+            ?data_node pmdco:0000006 ?value .
+            ?data_node iao:0000235 ?hash_node .
+            ?hash_node a iao:0020000 .
+            ?hash_node pmdco:0000006 ?hash .
+        }
+    """)
+    return graph
+
+
+def _check_consistency_of_digraph(G: SemantikonDiGraph):
+    for node, data in G.nodes.data():
+        if "cancels" in data and "derived_from" not in data:
+            raise ValueError("'cancels' requires 'derived_from' on the same output.")
+        if "derived_from" not in data:
+            continue
+        expected_input = Input(
+            node=node.node, port=data["derived_from"].replace("inputs.", "")
+        )
+        if expected_input not in G.nodes:
+            raise ValueError(
+                f"Node '{node}' is derived from '{data['derived_from']}' but"
+                f" expected input '{expected_input}' not found in the graph."
+            )
+        if "uri" not in data and "uri" in G.nodes[expected_input]:
+            warnings.warn(
+                f"Node '{node}' is derived from '{data['derived_from']}' which"
+                " has a URI defined, but the node itself does not have a URI."
+                f" '{node}' remains without a URI.",
+                UserWarning,
+            )
+
+
 def get_knowledge_graph(
-    wf_dict: dict,
+    wf_dict: dict | fr.schemas.DagData | fr.schemas.WorkflowRecipe,
     include_t_box: bool = True,
     include_a_box: bool = True,
     hash_data: bool = True,
     remove_data: bool = False,
     extract_dataclasses: bool = False,
     prefix: str | None = None,
+    store_data: bool = False,
+    file_name: str | None = None,
+    pmdco_uri: str = "https://w3id.org/pmd/co/3.1.1",
 ) -> Graph:
     """
-    Generate RDF graph from a dictionary containing workflow information
+    Generate RDF graph from workflow information
 
     Args:
-        wf_dict (dict): dictionary containing workflow information
+        wf_dict (fr.schemas.DagData|fr.schemas.WorkflowRecipe): ``flowrep``
+            object containing workflow information. Passing a ``dict`` is
+            deprecated and will be removed in a future version.
         include_t_box (bool): if True, include T-Box information
         include_a_box (bool): if True, include A-Box information
         hash_data (bool): if True, compute and include hash values for data nodes
@@ -319,19 +336,84 @@ def get_knowledge_graph(
     Returns:
         (rdflib.Graph): graph containing workflow information
     """
-    G = serialize_and_convert_to_networkx(
-        wf_dict, hash_data=hash_data, remove_data=remove_data, prefix=prefix
+    G = serialize_instance_to_networkx(wf_dict, hash_data=hash_data, prefix=prefix)
+    return _get_knowledge_graph_from_digraph(
+        G,
+        include_t_box=include_t_box,
+        include_a_box=include_a_box,
+        remove_data=remove_data,
+        extract_dataclasses=extract_dataclasses,
+        store_data=store_data,
+        file_name=file_name,
+        pmdco_uri=pmdco_uri,
     )
+
+
+def _get_knowledge_graph_from_digraph(
+    G: SemantikonInstanceGraph,
+    include_t_box: bool = True,
+    include_a_box: bool = True,
+    remove_data: bool = False,
+    extract_dataclasses: bool = False,
+    store_data: bool = False,
+    file_name: str | None = None,
+    pmdco_uri: str = "https://w3id.org/pmd/co/3.0.0",
+) -> Graph:
+    _check_consistency_of_digraph(G.recipe_graph)
     graph = _get_bound_graph()
+    graph += _import_pmdco(pmdco_uri=pmdco_uri)
     if include_t_box:
-        graph += _nx_to_kg(G, t_box=True)
+        graph += _nx_to_kg(G.recipe_graph, t_box=True)
     if include_a_box:
         graph += _nx_to_kg(G, t_box=False)
     if extract_dataclasses:
         graph += extract_dataclass(
             graph=graph, include_t_box=include_t_box, include_a_box=include_a_box
         )
+    if store_data:
+        if file_name is not None and not file_name.endswith(".h5"):
+            file_name += ".h5"
+        _store_data(
+            graph, file_name=file_name if file_name else f"{_get_graph_hash(G)}.h5"
+        )
+    if remove_data:
+        graph = _remove_data(graph)
     return graph
+
+
+def _store_data(graph: Graph, file_name: str | Path):
+    query = """SELECT DISTINCT ?data_node ?hash ?value WHERE {
+        ?data_node pmdco:0000006 ?value .
+        ?data_node iao:0000235 ?hash_node .
+        ?hash_node a iao:0020000 .
+        ?hash_node pmdco:0000006 ?hash .
+    }"""
+    file_path = str(Path(file_name).absolute().as_uri())
+    file_path_id = sha256(file_path.encode("utf-8")).hexdigest()
+    file_data_item = BNode(f"file_{file_path_id}")
+    data_dict = {}
+    for row in graph.query(query):
+        assert not isinstance(row, bool)
+        assert isinstance(row[1], Literal) and isinstance(row[2], Literal)
+        data_dict[row[1].toPython()] = row[2].toPython()
+        if (file_data_item, RDF.type, SNS.file_data_item) not in graph:
+            graph.add((file_data_item, RDF.type, SNS.file_data_item))
+            graph.add((file_data_item, SNS.has_url, Literal(file_path)))
+            data_format_spec = BNode(f"filefmt_{file_path_id}")
+            graph.add((file_data_item, SNS.has_part, data_format_spec))
+            graph.add((data_format_spec, RDF.type, SNS.hdf5))
+        file_part_id = sha256(str(row[0]).encode("utf-8")).hexdigest()
+        file_part = BNode(f"filepart_{file_part_id}")
+        graph.add((file_data_item, SNS.has_part, file_part))
+        graph.add((file_part, SNS.has_url, Literal(f"object/{row[1]}")))
+        graph.add((file_part, SNS.is_about, row[0]))
+    bagofholding.H5Bag.save(data_dict, file_name)
+
+
+def load_data(file_name: str, object_location: str | None = None) -> dict:
+    bag = bagofholding.H5Bag(file_name)
+    p = f"object/{object_location}" if object_location else "object"
+    return bag.load(p)
 
 
 def function_to_knowledge_graph(function: Callable) -> Graph:
@@ -388,20 +470,39 @@ def _function_to_graph(
         Graph: An RDF graph representing the function and its metadata.
     """
     g = _get_bound_graph()
-    g.add((f_node, RDF.type, SNS.software_method))
-    g.add((f_node, RDFS.label, Literal(data["qualname"])))
+    g.add((f_node, RDF.type, SNS.workflow_function))
+    f_name = BASE[data["qualname"] + "_function_name"]
+    g.add((f_name, RDF.type, SNS.function_name))
+    g.add((f_name, SNS.has_value, Literal(data["qualname"])))
+    g.add((f_node, SNS.denoted_by, f_name))
+    g.add(
+        (
+            f_name,
+            RDFS.label,
+            Literal(f"Function name '{data['qualname']}'"),
+        )
+    )
     if data.get("docstring", "") != "":
-        docstring = BNode(f_node + "_docstring")
+        docstring = URIRef(f_node + "_docstring")
         g.add((docstring, RDF.type, SNS.textual_entity))
-        g.add((docstring, RDF.value, Literal(data["docstring"])))
-        g.add((f_node, SNS.denoted_by, docstring))
+        g.add((docstring, SNS.has_value, Literal(data["docstring"])))
+        g.add((docstring, SNS.is_about, f_node))
     if uri is not None:
-        g.add((f_node, SNS.is_about, uri))
+        assert isinstance(uri, URIRef)
+        instance_iri = URIRef(f"{f_node}_instance")
+        g.add((f_node, SNS.is_about, instance_iri))
+        g.add((instance_iri, RDF.type, uri))
     if data.get("hash", "") != "":
-        hash_bnode = BNode(f_node + "_hash")
+        hash_bnode = URIRef(f_node + "_hash")
         g.add((f_node, SNS.denoted_by, hash_bnode))
         g.add((hash_bnode, RDF.type, SNS.identifier))
-        g.add((hash_bnode, RDF.value, Literal(data["hash"])))
+        g.add((hash_bnode, SNS.has_value, Literal(data["hash"])))
+        g.add((hash_bnode, RDFS.label, Literal(f"{data['qualname']}_hash")))
+    if data.get("module", "") != "":
+        module = BASE[data["module"].replace(".", "_")]
+        g.add((f_node, SNS.denoted_by, module))
+        g.add((module, RDF.type, SNS.import_path))
+        g.add((module, SNS.has_value, Literal(data["module"])))
     for io, io_args in zip(["input", "output"], [input_args, output_args]):
         for ii, arg in enumerate(io_args):
             if "label" in arg:
@@ -410,13 +511,13 @@ def _function_to_graph(
                 arg_name = arg["arg"]
             else:
                 arg_name = f"output_{ii}"
-            arg_node = BNode(f"{f_node}_{io}_{arg_name}")
+            arg_node = URIRef(f"{f_node}_{io}_{arg_name}")
             if io == "input":
                 g.add((arg_node, RDF.type, SNS.input_specification))
             else:
                 g.add((arg_node, RDF.type, SNS.output_specification))
-            g.add((arg_node, RDFS.label, Literal(arg_name)))
-            g.add((f_node, SNS.has_parameter_specification, arg_node))
+            g.add((arg_node, SNS.local_identifier, Literal(arg_name)))
+            g.add((f_node, SNS.has_part, arg_node))
             g.add(
                 (arg_node, SNS.has_parameter_position, Literal(arg.get("position", ii)))
             )
@@ -425,7 +526,12 @@ def _function_to_graph(
                     (arg_node, SNS.has_default_literal_value, Literal(arg["default"]))
                 )
             if "uri" in arg:
-                g.add((arg_node, SNS.is_about, arg["uri"]))
+                assert isinstance(arg["uri"], URIRef)
+                uri_node = BNode(str(arg_node) + "_uri")
+                g.add((uri_node, RDF.type, OWL.Restriction))
+                g.add((uri_node, OWL.onProperty, SNS.is_about))
+                g.add((uri_node, OWL.allValuesFrom, arg["uri"]))
+                g.add((arg_node, RDF.type, uri_node))
             if "restrictions" in arg:
                 g += _restrictions_to_triples(
                     arg["restrictions"],
@@ -435,8 +541,25 @@ def _function_to_graph(
     return g
 
 
+def _graph_to_function(graph: Graph, f_node: URIRef) -> dict[str, Any]:
+    """
+    Extract function metadata from an RDF graph produced by ``_function_to_graph``.
+
+    Args:
+        graph (Graph): RDF graph containing function metadata.
+        f_node (URIRef): Function node to extract.
+
+    Returns:
+        dict[str, Any]: Data payload compatible with ``_function_to_graph``.
+    """
+
+    from semantikon.kg_to_flowrep import _graph_to_function as _graph_to_function_impl
+
+    return _graph_to_function_impl(graph, f_node)
+
+
 def _wf_node_to_graph(
-    node_name: str,
+    node_name: Node,
     data: dict,
     G: SemantikonDiGraph,
     t_box: bool,
@@ -448,81 +571,171 @@ def _wf_node_to_graph(
             g += _function_to_graph(
                 f_node,
                 data["function"],
-                input_args=[G.nodes[item] for item in G.predecessors(node_name)],
-                output_args=[G.nodes[item] for item in G.successors(node_name)],
+                input_args=[
+                    {"arg": item.port} | G.nodes[item]
+                    for item in G.predecessors(node_name)
+                ],
+                output_args=[
+                    {"arg": item.port} | G.nodes[item]
+                    for item in G.successors(node_name)
+                ],
                 uri=data.get("uri"),
             )
     if t_box:
-        node = G.t_ns[node_name]
+        node = BASE[G.t_ns + node_name]
         for io in [G.predecessors(node_name), G.successors(node_name)]:
             for item in io:
                 g += _to_owl_restriction(
                     node,
                     SNS.has_part,
-                    G.t_ns[item],
+                    BASE[G.t_ns + item],
                 )
-        g.add((G.t_ns[node_name], RDFS.subClassOf, SNS.process))
+        if data.get("type") in _NODE_TYPE_CLASSES:
+            g.add((node, RDFS.subClassOf, _NODE_TYPE_CLASSES[data["type"]]))
+        else:
+            g.add((node, RDFS.subClassOf, SNS.workflow_node))
         if "function" in data:
             g += _to_owl_restriction(
                 node,
-                SNS.has_participant,
+                SNS.concretizes,
                 f_node,
                 restriction_type=OWL.hasValue,
             )
-        g.add((node, RDFS.label, Literal(node_name)))
+        g.add((node, RDFS.label, Literal(str(node_name))))
+        g.add((node, SNS.local_identifier, Literal(node_name.name)))
+        if node_name.owner:
+            g += _to_owl_restriction(
+                BASE[G.t_ns + node_name.owner],
+                SNS.has_part,
+                node,
+            )
     else:
-        node = G.get_a_node(node_name)
-        g.add((node, RDF.type, G.t_ns[node_name]))
+        node = BASE[G.a_ns + node_name]
+        g.add((node, RDF.type, BASE[G.t_ns + G.recipe_of(node_name)]))
+        g.add((node, RDFS.label, Literal(G.a_ns_short + str(node_name))))
         for inp in G.predecessors(node_name):
-            g.add((node, SNS.has_part, G.get_a_node(inp)))
+            g.add((node, SNS.has_part, BASE[G.a_ns + inp]))
         for out in G.successors(node_name):
-            g.add((node, SNS.has_part, G.get_a_node(out)))
+            g.add((node, SNS.has_part, BASE[G.a_ns + out]))
         if "function" in data:
-            g.add((node, SNS.has_participant, f_node))
+            g.add((node, SNS.concretizes, f_node))
+        if node_name.owner:
+            g.add((BASE[G.a_ns + node_name.owner], SNS.has_part, node))
     return g
 
 
-def _input_is_connected(io: str, G: SemantikonDiGraph) -> bool:
+def _output_is_connected(io: Node | IO, G: SemantikonDiGraph) -> bool:
+    candidate = list(G.successors(io))
+    n_candidates = len(candidate)
+    if n_candidates == 0:
+        return False
+    elif n_candidates == 1:
+        if isinstance(candidate[0], Node):
+            return True
+        return _output_is_connected(candidate[0], G)
+    elif n_candidates == 2 and _is_macro_input(io, G, tuple(candidate)):
+        return _output_is_connected(candidate[0], G) and _output_is_connected(
+            candidate[1], G
+        )
+    else:
+        return any(_output_is_connected(c, G) for c in candidate)
+
+
+def _is_macro_input(
+    io: Node | IO, G: SemantikonDiGraph, candidates: tuple[Node | IO, Node | IO]
+):
+    return isinstance(io, (Input, AInput)) and (
+        isinstance(candidates[0], Node)
+        and isinstance(candidates[1], (Input, AInput))
+        or isinstance(candidates[1], Node)
+        and isinstance(candidates[0], (Input, AInput))
+    )
+
+
+def _input_is_connected(io: IO | Node, G: SemantikonDiGraph) -> bool:
     candidate = list(G.predecessors(io))
-    if len(candidate) == 1:
-        if G.nodes[candidate[0]]["step"] == "node":
+    n_predecessors = len(candidate)
+    if n_predecessors == 0:
+        return False
+    elif n_predecessors == 1:
+        if isinstance(candidate[0], Node):
             return True
         return _input_is_connected(candidate[0], G)
-    assert len(candidate) == 0
-    return False
+    elif n_predecessors == 2 and _is_macro_output(io, G, tuple(candidate)):
+        return all(
+            _input_is_connected(cc, G) for cc in candidate if not isinstance(cc, Node)
+        )
+    else:
+        raise ValueError(f"Too many predecessors for {io}: {candidate}")
 
 
-def _detect_io_from_str(G: SemantikonDiGraph, seeked_io: str, ref_io: str) -> str:
-    assert seeked_io.startswith(("inputs", "outputs"))
-    main_node = ref_io.replace(".", "-").split("-outputs-")[0].split("-inputs-")[0]
-    candidate = (
-        G.predecessors(main_node) if "inputs" in seeked_io else G.successors(main_node)
+def _is_macro_output(
+    io: IO | Node, G: SemantikonDiGraph, candidates: tuple[Node | IO, Node | IO]
+):
+    return isinstance(io, (Output, AOutput)) and (
+        isinstance(candidates[0], Node)
+        and isinstance(candidates[1], (Output, AOutput))
+        or isinstance(candidates[1], Node)
+        and isinstance(candidates[0], (Output, AOutput))
     )
-    for io in candidate:
-        if io.endswith(seeked_io.replace(".", "-")):
-            return G._get_data_node(io=io)
-    raise ValueError(f"IO {seeked_io} not found in graph")
+
+
+def _detect_io_from_str(
+    G: SemantikonRecipeGraph | SemantikonInstanceGraph, seeked_io: str, ref_io: IO
+) -> str:
+    assert seeked_io.startswith(("inputs", "outputs"))
+    full_io: IO
+    if isinstance(ref_io, AIO):
+        if seeked_io.startswith("inputs"):
+            full_io = AInput(
+                node=ref_io.node,
+                port=seeked_io.replace("inputs.", ""),
+                counter=ref_io.counter,
+            )
+        else:
+            full_io = AOutput(
+                node=ref_io.node,
+                port=seeked_io.replace("outputs.", ""),
+                counter=ref_io.counter,
+            )
+    elif seeked_io.startswith("inputs"):
+        full_io = Input(node=ref_io.node, port=seeked_io.replace("inputs.", ""))
+    else:
+        full_io = Output(node=ref_io.node, port=seeked_io.replace("outputs.", ""))
+    if full_io not in G.nodes:
+        raise ValueError(f"IO {seeked_io} not found in graph")
+    if isinstance(G, SemantikonInstanceGraph):
+        assert isinstance(full_io, AIO)
+        return G._get_data_node(io=full_io)
+    return G._get_data_node(io=full_io)
+
+
+def _triple_node_to_rdf(
+    term: URIRef | BNode | str | None,
+    node_name: IO,
+    data_node: URIRef,
+    G: SemantikonDiGraph,
+    t_box: bool,
+) -> IdentifiedNode:
+    if isinstance(term, SemantikonURI):
+        return term.get_class() if t_box else term.get_instance()
+    elif isinstance(term, (URIRef, BNode)):
+        return term
+    elif term == "self" or term is None:
+        return data_node
+    else:
+        assert isinstance(term, str)
+        io = _detect_io_from_str(G=G, seeked_io=term, ref_io=node_name)
+        return BASE[G.t_ns + io] if t_box else BASE[G.a_ns + io]
 
 
 def _translate_triples(
-    triples: _triple_type,
-    node_name: str,
-    data_node: BNode,
+    triples: TripleList,
+    node_name: IO,
+    data_node: URIRef,
     G: SemantikonDiGraph,
     t_box: bool,
 ) -> Graph:
-    def _local_str_to_uriref(t: URIRef | BNode | str | None) -> IdentifiedNode | BNode:
-        if isinstance(t, SemantikonURI):
-            return t.get_instance() if not t_box else t.get_class()
-        elif isinstance(t, (URIRef, BNode)):
-            return t
-        elif t == "self" or t is None:
-            return data_node
-        else:
-            assert isinstance(t, str)
-            io = _detect_io_from_str(G=G, seeked_io=t, ref_io=node_name)
-            return G.t_ns[io] if t_box else G.get_a_node(io)
-
     g = _get_bound_graph()
     for triple in triples:
         if len(triple) == 2:
@@ -530,9 +743,11 @@ def _translate_triples(
             p, o = triple
         else:
             s, p, o = triple
-        s_n = _local_str_to_uriref(s)
-        o_n = _local_str_to_uriref(o)
+        s_n = _triple_node_to_rdf(s, node_name, data_node, G, t_box)
+        o_n = _triple_node_to_rdf(o, node_name, data_node, G, t_box)
         if t_box:
+            assert isinstance(s_n, URIRef | None)
+            assert isinstance(o_n, URIRef)
             g += _to_owl_restriction(s_n, p, o_n)
         else:
             g.add((s_n, p, o_n))
@@ -543,14 +758,16 @@ def _translate_triples(
 
 
 def _restrictions_to_triples(
-    restrictions: _rest_type, data_node: URIRef | BNode, predicate: URIRef | None = None
+    restrictions: RestrictionTuple | tuple[RestrictionTuple, ...],
+    data_node: URIRef,
+    predicate: URIRef | None = None,
 ) -> Graph:
     """
     Converts restrictions into triples for OWL restrictions or SHACL constraints.
 
     Args:
-        restrictions (_rest_type): The restrictions to convert.
-        data_node (URIRef | BNode): The node to which the restrictions apply.
+        restrictions (RestrictionTuple): The restrictions to convert.
+        data_node (URIRef): The node to which the restrictions apply.
         predicate (URIRef | None): The predicate to use for OWL restrictions
             (default: RDFS.subClassOf).
 
@@ -561,7 +778,7 @@ def _restrictions_to_triples(
     assert isinstance(restrictions, tuple | list)
     assert isinstance(restrictions[0], tuple | list)
     if not isinstance(restrictions[0][0], tuple | list):
-        restrictions = cast(_rest_type, (restrictions,))
+        restrictions = cast("tuple[RestrictionTuple, ...]", (restrictions,))
 
     for r_set in restrictions:
         # Determine whether the restriction is OWL or SHACL based on the predicates
@@ -600,46 +817,59 @@ def _restrictions_to_triples(
 
 
 def _wf_input_to_graph(
-    node_name: str,
+    node_name: Input | AInput,
     data: dict,
     G: SemantikonDiGraph,
     t_box: bool,
 ) -> Graph:
     g = _get_bound_graph()
+    units = data.get("units", data.get("unit"))
+    if "derived_from" in data:
+        raise ValueError(
+            f"'derived_from' (defined for the argument '{node_name.port}') is not"
+            " supported for inputs."
+        )
     if t_box:
-        data_node = G.t_ns[G._get_data_node(io=node_name)]
+        data_node = BASE[G.t_ns + G._get_data_node(io=node_name)]
         if _input_is_connected(node_name, G):
             out = list(G.predecessors(node_name))
             assert len(out) <= 1
             if len(out) == 1:
-                assert G.nodes[out[0]]["step"] in ["outputs", "inputs"]
-                if G.nodes[out[0]]["step"] == "outputs":
+                assert isinstance(out[0], IO)
+                if isinstance(out[0], Output):
                     g += _to_owl_restriction(
-                        G.t_ns[out[0]], SNS.has_specified_output, data_node
+                        BASE[G.t_ns + out[0]], SNS.has_participant, data_node
                     )
-            if "units" in data:
-                g += _to_owl_restriction(
-                    base_node=data_node,
-                    on_property=QUDT.hasUnit,
-                    target_class=_units_to_uri(data["units"]),
-                    restriction_type=OWL.hasValue,
-                )
-            if "uri" in data:
-                g += _to_owl_restriction(
-                    data_node,
-                    SNS.specifies_value_of,
-                    data["uri"],
-                    restriction_type=OWL.allValuesFrom,
-                )
+        if units is not None:
+            g += _to_owl_restriction(
+                base_node=data_node,
+                on_property=QUDT.hasUnit,
+                target_class=_units_to_uri(units),
+                restriction_type=OWL.hasValue,
+            )
+        if "uri" in data:
+            g += _to_owl_restriction(
+                data_node,
+                SNS.specifies_value_of,
+                data["uri"],
+                restriction_type=OWL.allValuesFrom,
+            )
         if "restrictions" in data:
             g += _restrictions_to_triples(data["restrictions"], data_node=data_node)
+        if "constant_value" in data:
+            g += _to_owl_restriction(
+                base_node=data_node,
+                on_property=SNS.has_value,
+                target_class=_constant_to_literal(data["constant_value"]),
+                restriction_type=OWL.hasValue,
+            )
     else:
-        data_node = G.get_a_node(G._get_data_node(io=node_name))
+        data_node = BASE[G.a_ns + G._get_data_node(io=node_name)]
         if not _input_is_connected(node_name, G):
-            if "units" in data:
-                g.add((data_node, QUDT.hasUnit, _units_to_uri(data["units"])))
+            if units is not None:
+                g.add((data_node, QUDT.hasUnit, _units_to_uri(units)))
             if "uri" in data:
-                bnode = BNode(str(data_node) + "_uri")
+                bnode = URIRef(str(data_node) + "_uri")
                 g.add((bnode, RDF.type, data["uri"]))
                 g.add((data_node, SNS.specifies_value_of, bnode))
     g += _wf_io_to_graph(
@@ -648,72 +878,109 @@ def _wf_input_to_graph(
         data_node=data_node,
         G=G,
         io_assignment=SNS.input_assignment,
-        has_specified_io=SNS.has_specified_input,
+        has_specified_io=SNS.has_participant,
         t_box=t_box,
     )
     return g
 
 
 def _wf_output_to_graph(
-    node_name: str,
+    node_name: Output,
     data: dict,
     G: SemantikonDiGraph,
     t_box: bool,
 ) -> Graph:
     g = _get_bound_graph()
     if t_box:
-        data_node = G.t_ns[G._get_data_node(io=node_name)]
+        data_node = BASE[G.t_ns + G._get_data_node(io=node_name)]
+        if not _output_is_connected(node_name, G):
+            if "uri" in data:
+                g += _to_owl_restriction(
+                    data_node,
+                    SNS.specifies_value_of,
+                    data["uri"],
+                    restriction_type=OWL.allValuesFrom,
+                )
+            units = data.get("units", data.get("unit"))
+            if units is not None:
+                g += _to_owl_restriction(
+                    base_node=data_node,
+                    on_property=QUDT.hasUnit,
+                    target_class=_units_to_uri(units),
+                    restriction_type=OWL.hasValue,
+                )
     else:
-        data_node = G.get_a_node(G._get_data_node(io=node_name))
-        if "units" in data:
-            g.add((data_node, QUDT.hasUnit, _units_to_uri(data["units"])))
+        data_node = BASE[G.a_ns + G._get_data_node(io=node_name)]
+        units = data.get("units", data.get("unit"))
+        if units is not None:
+            g.add((data_node, QUDT.hasUnit, _units_to_uri(units)))
         if "uri" in data:
-            bnode = BNode()
-            g.add((bnode, RDF.type, data["uri"]))
-            g.add((data_node, SNS.specifies_value_of, bnode))
+            instance = URIRef(str(data_node) + "_uri")
+            g.add((instance, RDF.type, data["uri"]))
+            g.add((data_node, SNS.specifies_value_of, instance))
     g += _wf_io_to_graph(
         node_name=node_name,
         data=data,
         data_node=data_node,
         G=G,
         io_assignment=SNS.output_assignment,
-        has_specified_io=SNS.has_specified_output,
+        has_specified_io=SNS.has_participant,
         t_box=t_box,
     )
     return g
 
 
 def _wf_io_to_graph(
-    node_name: str,
+    node_name: IO,
     data: dict,
-    data_node: BNode | URIRef,
+    data_node: URIRef,
     G: SemantikonDiGraph,
     io_assignment: URIRef,
     has_specified_io: URIRef,
     t_box: bool,
 ) -> Graph:
-    node = G.t_ns[node_name] if t_box else G.get_a_node(node_name)
+    node = BASE[G.t_ns + node_name] if t_box else BASE[G.a_ns + node_name]
     g = _get_bound_graph()
-    g.add((node, RDFS.label, Literal(node_name)))
+    g.add((node, SNS.local_identifier, Literal(node_name.port)))
     if t_box:
         g += _to_owl_restriction(node, has_specified_io, data_node)
+        g.add((node, RDFS.label, Literal(str(node_name))))
         g.add((node, RDFS.subClassOf, io_assignment))
+        if "function" not in G.get_data(node_name.node):
+            # Without function metadata this is the only record of the port order
+            # (for distributors, the position in the zipped ports)
+            g.add((node, SNS.has_parameter_position, Literal(data["position"])))
         g.add((data_node, RDFS.subClassOf, SNS.value_specification))
         if "hash" in data:
             g += _to_owl_restriction(data_node, SNS.denoted_by, SNS.identifier)
     else:
-        g.add((data_node, RDF.type, G.t_ns[G._get_data_node(io=node_name)]))
+        data_node_name = G._get_data_node(io=node_name)
+        t_data_node_name = G.recipe_graph._get_data_node(
+            io=cast(IO, G.recipe_of(node_name))
+        )
+        g.add((data_node, RDF.type, BASE[G.t_ns + t_data_node_name]))
+        g.add(
+            (
+                data_node,
+                RDFS.label,
+                Literal(G.a_ns_short + data_node_name),
+            )
+        )
+        g.add((node, RDFS.label, Literal(G.a_ns_short + str(node_name))))
         g.add((node, has_specified_io, data_node))
-        if "value" in data and g.value(data_node, RDF.value) is None:
-            g.add((data_node, RDF.value, Literal(data["value"])))
+        if "value" in data and g.value(data_node, SNS.has_value) is None:
+            g.add((data_node, SNS.has_value, Literal(data["value"])))
         if "hash" in data:
-            hash_bnode = G.get_a_node(G._get_data_node(io=node_name) + "_hash")
+            hash_bnode = BASE[G.a_ns + data_node_name + "_hash"]
             g.add((data_node, SNS.denoted_by, hash_bnode))
             g.add((hash_bnode, RDF.type, SNS.identifier))
-            g.add((hash_bnode, RDF.value, Literal(data["hash"])))
+            g.add((hash_bnode, SNS.has_value, Literal(data["hash"])))
+            g.add((hash_bnode, RDFS.label, Literal(f"{G.a_ns_short}{node_name}_hash")))
     triples = data.get("triples", [])
-    if triples != [] and not isinstance(triples[0], list | tuple):
+    if triples and not isinstance(triples[0], list | tuple):
         triples = [triples]
+    else:
+        triples = list(triples)
     if "derived_from" in data:
         triples.append(("self", SNS.derives_from, data["derived_from"]))
     if len(triples) > 0:
@@ -724,97 +991,101 @@ def _wf_io_to_graph(
             G=G,
             t_box=t_box,
         )
+    if "cancels" in data:
+        cancels = data["cancels"]
+        if cancels and not isinstance(cancels[0], list | tuple):
+            cancels = [cancels]
+        for triple in cancels:
+            subject, predicate, obj = (None, *triple) if len(triple) == 2 else triple
+            subject = _triple_node_to_rdf(subject, node_name, data_node, G, t_box)
+            if subject != data_node:
+                raise ValueError("'cancels' triples must have 'self' as their subject.")
+            obj = (
+                obj.get_class()
+                if isinstance(obj, SemantikonURI)
+                else _triple_node_to_rdf(obj, node_name, data_node, G, t_box)
+            )
+            cancellation = BNode()
+            g.add((data_node, BASE.cancels, cancellation))
+            g.add((cancellation, RDF.predicate, predicate))
+            g.add((cancellation, RDF.object, obj))
     return g
 
 
 def _parse_precedes(
     G: SemantikonDiGraph,
-    workflow_node: URIRef | BNode,
     t_box: bool,
 ) -> Graph:
     g = _get_bound_graph()
-    for node in G.nodes.data():
-        if node[1]["step"] == "node":
-            successors = list(_get_successor_nodes(G, node[0]))
-            if len(successors) == 0:
-                if t_box:
+    for node in G.nodes:
+        if isinstance(node, Node):
+            successors = list(_get_successor_nodes(G, node))
+            if t_box:
+                for succ in successors:
                     g += _to_owl_restriction(
-                        workflow_node, SNS.has_part, G.t_ns[node[0]]
+                        BASE[G.t_ns + node],
+                        SNS.precedes,
+                        BASE[G.t_ns + succ],
                     )
-                else:
-                    g.add((workflow_node, SNS.has_part, G.get_a_node(node[0])))
             else:
-                if t_box:
-                    for succ in successors:
-                        g += _to_owl_restriction(
-                            G.t_ns[node[0]],
+                for succ in successors:
+                    g.add(
+                        (
+                            BASE[G.a_ns + node],
                             SNS.precedes,
-                            G.t_ns[succ],
+                            BASE[G.a_ns + succ],
                         )
-                    g += _to_owl_restriction(
-                        workflow_node,
-                        SNS.has_part,
-                        G.t_ns[node[0]],
                     )
-                else:
-                    for succ in successors:
-                        g.add(
-                            (
-                                G.get_a_node(node[0]),
-                                SNS.precedes,
-                                G.get_a_node(succ),
-                            )
-                        )
-                    g.add((workflow_node, SNS.has_part, G.get_a_node(node[0])))
     return g
 
 
 def _parse_global_io(
     G: SemantikonDiGraph,
-    workflow_node: URIRef | BNode,
+    workflow_node: URIRef,
     t_box: bool,
 ) -> Graph:
     g = _get_bound_graph()
-    global_inputs = [
-        n for n in G.nodes.data() if G.in_degree(n[0]) == 0 and n[1]["step"] == "inputs"
+    global_inputs: list[Input] = [
+        n for n in G.nodes if G.in_degree(n) == 0 and isinstance(n, Input)
     ]
-    global_outputs = [
-        n
-        for n in G.nodes.data()
-        if G.out_degree(n[0]) == 0 and n[1]["step"] == "outputs"
+    global_outputs: list[Output] = [
+        n for n in G.nodes if G.out_degree(n) == 0 and isinstance(n, Output)
     ]
-    for global_io in [global_inputs, global_outputs]:
-        for io in global_io:
+    for io_list in (global_inputs, global_outputs):
+        for io in io_list:
             if t_box:
                 g += _to_owl_restriction(
                     workflow_node,
                     SNS.has_part,
-                    G.t_ns[io[0]],
+                    BASE[G.t_ns + io],
                 )
             else:
-                g.add((workflow_node, SNS.has_part, G.get_a_node(io[0])))
+                g.add((workflow_node, SNS.has_part, BASE[G.a_ns + io]))
     return g
 
 
-def _nx_to_kg(G: SemantikonDiGraph, t_box: bool) -> Graph:
+def _nx_to_kg(G: SemantikonRecipeGraph | SemantikonInstanceGraph, t_box: bool) -> Graph:
     g = _get_bound_graph()
-    workflow_node = G.t_ns[G.name] if t_box else G.get_a_node(G.name)
     for node_name, data in G.nodes.data():
-        data = data.copy()
-        step = data.pop("step")
+        data = G.get_data(node_name)
         if t_box:
-            g.add((G.t_ns[node_name], RDF.type, OWL.Class))
+            g.add((BASE[G.t_ns + node_name], RDF.type, OWL.Class))
         else:
-            g.add((G.get_a_node(node_name), RDF.type, G.t_ns[node_name]))
-        assert step in ["node", "inputs", "outputs"], f"Unknown step: {step}"
-        if step == "node":
+            g.add(
+                (
+                    BASE[G.a_ns + node_name],
+                    RDF.type,
+                    BASE[G.t_ns + G.recipe_of(node_name)],
+                )
+            )
+        if isinstance(node_name, Node):
             g += _wf_node_to_graph(
                 node_name=node_name,
                 data=data,
                 G=G,
                 t_box=t_box,
             )
-        elif step == "inputs":
+        elif isinstance(node_name, (Input, AInput)):
             g += _wf_input_to_graph(
                 node_name=node_name,
                 data=data,
@@ -829,14 +1100,7 @@ def _nx_to_kg(G: SemantikonDiGraph, t_box: bool) -> Graph:
                 t_box=t_box,
             )
 
-    if t_box:
-        g.add((workflow_node, RDF.type, OWL.Class))
-        g.add((workflow_node, RDFS.subClassOf, SNS.process))
-        g.add((workflow_node, RDFS.label, Literal(G.name)))
-    else:
-        g.add((workflow_node, RDF.type, G.t_ns[G.name]))
-    g += _parse_precedes(G=G, workflow_node=workflow_node, t_box=t_box)
-    g += _parse_global_io(G=G, workflow_node=workflow_node, t_box=t_box)
+    g += _parse_precedes(G=G, t_box=t_box)
     return g
 
 
@@ -869,7 +1133,7 @@ class _DataclassTranslator:
     def translate(
         self,
         *,
-        a_node: BNode,
+        a_node: URIRef,
         t_node: URIRef,
         value: Any,
         dtype: type,
@@ -896,8 +1160,11 @@ class _DataclassTranslator:
             dtype=dtype,
         )
 
+        field_metadata = {f.name: f.metadata for f in fields(dtype)}
+
         for field, annotation in dtype.__annotations__.items():
             metadata = meta_to_dict(annotation)
+            metadata.update(field_metadata.get(field, {}))
 
             t_field = self._to_subkey(t_node, field)
             a_field = self._to_subkey(a_node, field)
@@ -923,25 +1190,25 @@ class _DataclassTranslator:
 
         return g
 
-    def _to_subkey(self, node: URIRef | BNode, key: str):
+    def _to_subkey(self, node: URIRef, key: str):
         """
         Construct a deterministic sub-node for a dataclass field.
 
         Args:
-            node: Base URIRef or BNode.
+            node: Base URIRef
             key: Field name.
 
         Returns:
-            A new URIRef or BNode derived from the base node.
+            A new URIRef derived from the base node.
         """
         base = str(node).rsplit("_data", 1)[0]
-        return node.__class__(f"{base}_{key}_data")
+        return node.__class__(f"{base}-{key}")
 
     def _translate_nested_dataclasses(
         self,
         *,
         graph: Graph,
-        a_node: BNode,
+        a_node: URIRef,
         t_node: URIRef,
         value: Any,
         dtype: type,
@@ -964,6 +1231,19 @@ class _DataclassTranslator:
                     value=getattr(value, field, None),
                     dtype=field_type,
                 )
+
+    @staticmethod
+    def _to_field_label(field_node: URIRef) -> Literal:
+        """
+        Generate a human-readable label for a dataclass field.
+
+        Args:
+            field_node: URIRef representing the field.
+
+        Returns:
+            A Literal containing the field label.
+        """
+        return Literal(str(field_node).rsplit("#", 1)[-1].rsplit("/", 1)[-1])
 
     def _emit_tbox(
         self,
@@ -988,11 +1268,18 @@ class _DataclassTranslator:
             target_class=field_node,
         )
 
-        if "units" in metadata:
+        graph.add((field_node, RDFS.subClassOf, SNS.value_specification))
+        graph.add((field_node, RDFS.label, self._to_field_label(field_node)))
+        graph.add(
+            (field_node, SNS.local_identifier, Literal(field_node.split("-")[-1]))
+        )
+
+        units = metadata.get("units", metadata.get("unit"))
+        if units is not None:
             graph += _to_owl_restriction(
                 base_node=field_node,
                 on_property=QUDT.hasUnit,
-                target_class=_units_to_uri(metadata["units"]),
+                target_class=_units_to_uri(units),
                 restriction_type=OWL.hasValue,
             )
 
@@ -1001,14 +1288,15 @@ class _DataclassTranslator:
                 base_node=field_node,
                 on_property=SNS.specifies_value_of,
                 target_class=metadata["uri"],
+                restriction_type=OWL.allValuesFrom,
             )
 
     def _emit_abox(
         self,
         *,
         graph: Graph,
-        parent: BNode,
-        field_node: BNode,
+        parent: URIRef,
+        field_node: URIRef,
         field_class: URIRef,
         metadata: dict,
         value: Any,
@@ -1025,17 +1313,22 @@ class _DataclassTranslator:
         """
         graph.add((parent, SNS.has_part, field_node))
         graph.add((field_node, RDF.type, field_class))
+        graph.add((field_node, RDFS.label, self._to_field_label(field_node)))
+        graph.add(
+            (field_node, SNS.local_identifier, Literal(field_node.split("-")[-1]))
+        )
 
-        if "units" in metadata:
-            graph.add((field_node, QUDT.hasUnit, _units_to_uri(metadata["units"])))
+        units = metadata.get("units", metadata.get("unit"))
+        if units is not None:
+            graph.add((field_node, QUDT.hasUnit, _units_to_uri(units)))
 
         if "uri" in metadata:
-            bnode = BNode()
-            graph.add((bnode, RDF.type, metadata["uri"]))
-            graph.add((field_node, SNS.specifies_value_of, bnode))
+            instance = URIRef(str(field_node) + "_uri")
+            graph.add((instance, RDF.type, metadata["uri"]))
+            graph.add((field_node, SNS.specifies_value_of, instance))
 
         if value is not None:
-            graph.add((field_node, RDF.value, Literal(value)))
+            graph.add((field_node, SNS.has_value, Literal(value)))
 
 
 def extract_dataclass(
@@ -1044,7 +1337,7 @@ def extract_dataclass(
     include_a_box: bool = True,
 ) -> Graph:
     """
-    Extract dataclass-backed RDF.value entries from a graph and translate
+    Extract dataclass-backed SNS.has_value entries from a graph and translate
     them into RDF TBox and/or ABox triples.
 
     This function preserves the original public API while delegating
@@ -1064,13 +1357,16 @@ def extract_dataclass(
         include_a_box=include_a_box,
     )
 
-    for subj, obj in graph.subject_objects(RDF.value):
+    for subj, obj in graph.subject_objects(SNS.has_value):
+        assert isinstance(obj, Literal)
         py_value = obj.toPython()
         if not is_dataclass(py_value):
             continue
 
         t_node = graph.value(subj, RDF.type, any=False)
 
+        assert isinstance(subj, URIRef)
+        assert isinstance(t_node, URIRef)
         out += translator.translate(
             a_node=subj,
             t_node=t_node,
@@ -1084,165 +1380,15 @@ def extract_dataclass(
 def _get_successor_nodes(G, node_name):
     for out in G.successors(node_name):
         for inp in G.successors(out):
-            yield from G.successors(inp)
-
-
-class _WorkflowGraphSerializer:
-    """
-    Serializes a workflow dictionary into a SemantikonDiGraph.
-    """
-
-    def __init__(self, wf_dict: dict, prefix: str | None = None):
-        self.wf_dict = wf_dict
-        self.node_dict: dict = {}
-        self.channel_dict: dict = {}
-        self.edge_list: list[list[str]] = []
-        self.prefix = prefix
-
-    # -----------------------------
-    # String utilities
-    # -----------------------------
-
-    @staticmethod
-    def _remove_us(*args: str) -> str:
-        s = ".".join(args)
-        return ".".join(part.split("__")[-1] for part in s.split("."))
-
-    @staticmethod
-    def _dot(*args: str | None) -> str:
-        return ".".join(a for a in args if a is not None)
-
-    # -----------------------------
-    # Serialization
-    # -----------------------------
-
-    def serialize(self) -> SemantikonDiGraph:
-        self._serialize_workflow(self.wf_dict, self.wf_dict["label"])
-        return self._build_graph()
-
-    def _serialize_workflow(self, wf_dict: dict, prefix: str) -> None:
-        self._serialize_node_metadata(wf_dict, prefix)
-        self._serialize_channels(wf_dict, prefix)
-        self._serialize_children(wf_dict, prefix)
-        self._serialize_edges(wf_dict, prefix)
-
-    def _serialize_node_metadata(self, wf_dict: dict, prefix: str) -> None:
-        self.node_dict[prefix] = {
-            k: v for k, v in wf_dict.items() if k not in {"nodes", "edges"}
-        }
-
-        assert "function" in wf_dict or wf_dict["type"] != "Function"
-
-        if "function" in wf_dict:
-            meta = get_function_dict(wf_dict["function"])
-            meta["identifier"] = ".".join(
-                (meta["module"], meta["qualname"], meta["version"])
-            )
-            self.node_dict[prefix]["function"] = meta
-
-    def _serialize_channels(self, wf_dict: dict, prefix: str) -> None:
-        for io_type in ("inputs", "outputs"):
-            for pos, (arg, channel) in enumerate(wf_dict.get(io_type, {}).items()):
-                label = self._remove_us(prefix, io_type, arg)
-                assert "semantikon_type" not in channel
-
-                self.channel_dict[label] = channel | {
-                    "semantikon_type": io_type,
-                    "position": channel.get("position", pos),
-                    "arg": arg,
-                }
-
-    def _serialize_children(self, wf_dict: dict, prefix: str) -> None:
-        for key, node in wf_dict.get("nodes", {}).items():
-            self._serialize_workflow(node, self._dot(prefix, key))
-
-    def _serialize_edges(self, wf_dict: dict, prefix: str) -> None:
-        for edge in wf_dict.get("edges", []):
-            self.edge_list.append([self._remove_us(prefix, a) for a in edge])
-
-    # -----------------------------
-    # Graph construction
-    # -----------------------------
-
-    def _build_graph(self) -> SemantikonDiGraph:
-        G = SemantikonDiGraph(prefix=self.prefix)
-
-        self._add_channels(G)
-        self._add_nodes(G)
-        self._add_edges(G)
-
-        return self._relabel_graph(G)
-
-    def _add_channels(self, G: SemantikonDiGraph) -> None:
-        for key, data in self.channel_dict.items():
-            G.add_node(
-                key,
-                step=data["semantikon_type"],
-                **{k: v for k, v in data.items() if k != "semantikon_type"},
-            )
-
-    def _add_nodes(self, G: SemantikonDiGraph) -> None:
-        for key, data in self.node_dict.items():
-            if "." not in key:
-                G.name = key
-                continue
-
-            G.add_node(
-                key,
-                step="node",
-                **{k: v for k, v in data.items() if k not in {"inputs", "outputs"}},
-            )
-
-            for inp in data.get("inputs", {}):
-                G.add_edge(f"{key}.inputs.{inp}", key)
-
-            for out in data.get("outputs", {}):
-                G.add_edge(key, f"{key}.outputs.{out}")
-
-    def _add_edges(self, G: SemantikonDiGraph) -> None:
-        for edge in self.edge_list:
-            G.add_edge(*edge)
-
-    @staticmethod
-    def _relabel_graph(G: SemantikonDiGraph) -> SemantikonDiGraph:
-        mapping = {n: n.replace(".", "-") for n in G.nodes()}
-        return nx.relabel_nodes(G, mapping, copy=True)
-
-
-def serialize_and_convert_to_networkx(
-    wf_dict: dict,
-    hash_data: bool = True,
-    remove_data: bool = False,
-    prefix: str | None = None,
-) -> SemantikonDiGraph:
-    """
-    Serialize a workflow dictionary into a SemantikonDiGraph, optionally
-    hashing node data.
-
-    Args:
-        wf_dict (dict): The workflow dictionary to serialize.
-        hash_data (bool): Whether to hash node data.
-        remove_data (bool): Whether to remove original data after hashing.
-            Data cannot be removed when `hash_data` is False.
-        prefix (str | None): Optional prefix for node names.
-
-    Returns:
-        SemantikonDiGraph: The serialized workflow graph.
-    """
-    G = _WorkflowGraphSerializer(wf_dict, prefix=prefix).serialize()
-    if hash_data:
-        hashed_dict = get_hashed_node_dict(wf_dict)
-        for node, data in hashed_dict.items():
-            G.append_hash(node, data["hash"])
-        if remove_data:
-            G.remove_data()
-    return G
+            for succ in G.successors(inp):
+                if isinstance(succ, Node):
+                    yield succ
 
 
 def _to_owl_restriction(
     base_node: URIRef | None,
     on_property: URIRef,
-    target_class: URIRef,
+    target_class: URIRef | Literal,
     restriction_type: URIRef = OWL.someValuesFrom,
 ) -> Graph:
     g = _get_bound_graph()
@@ -1262,41 +1408,6 @@ def _to_owl_restriction(
         g.add((base_node, RDFS.subClassOf, restriction_node))
 
     return g
-
-
-def _get_graph_hash(G: SemantikonDiGraph, with_global_inputs: bool = True) -> str:
-    """
-    Generate a hash for a NetworkX graph, making sure that data types and
-    values (except for the global ones) because they can often not be
-    serialized.
-
-    Args:
-        G (SemantikonDiGraph): input graph
-        with_global_inputs (bool): if True, keep values for global inputs
-
-    Returns:
-        (str): hash of the graph
-    """
-    G_tmp = G.copy()
-    for node in G_tmp.nodes:
-        if "default" in G_tmp.nodes[node]:
-            default = G_tmp.nodes[node].pop("default")
-            if "value" not in G_tmp.nodes[node]:
-                G_tmp.nodes[node]["value"] = default
-        if "value" in G_tmp.nodes[node]:
-            if G_tmp.in_degree(node) > 0 or not with_global_inputs:
-                del G_tmp.nodes[node]["value"]
-            elif is_dataclass(G_tmp.nodes[node]["value"]):
-                G_tmp.nodes[node]["value"] = asdict(G_tmp.nodes[node]["value"])
-        if "dtype" in G_tmp.nodes[node]:
-            del G_tmp.nodes[node]["dtype"]
-
-    for _, attrs in G_tmp.nodes(data=True):
-        attrs["canon"] = json.dumps(attrs, sort_keys=True)
-
-    return nx.algorithms.graph_hashing.weisfeiler_lehman_graph_hash(
-        G_tmp, node_attr="canon"
-    )
 
 
 def _get_undefined_connections(g, term):
@@ -1323,14 +1434,17 @@ class _OWLToSHACLConverter:
         """
         self.owl_graph = owl_graph
         self.excluded_nodes = excluded_nodes
-        self.shacl_graph = _get_bound_graph()
-        self.node_shapes: dict[URIRef, BNode] = {}
-        self.shacl_graph.bind("sh", str(SH))
-        self.shacl_graph.bind("sns", str(BASE))
 
-    def iter_supported_restrictions(self):
+    @staticmethod
+    def _new_shacl_graph():
+        shacl_graph = _get_bound_graph()
+        shacl_graph.bind("sh", str(SH))
+        shacl_graph.bind("sns", str(BASE))
+        return shacl_graph
+
+    def _iter_supported_restrictions(self):
         """
-        Yield (base_class, restriction_node, property, restriction_type, value)
+        Yield (base_class, property, restriction_type, value) tuples
         for supported OWL restrictions.
         """
         for r in self.owl_graph.subjects(RDF.type, OWL.Restriction):
@@ -1351,45 +1465,79 @@ class _OWLToSHACLConverter:
                 for base_cls in self.owl_graph.subjects(RDFS.subClassOf, r):
                     yield base_cls, prop, restriction_type, value
 
-    def convert(self) -> Graph:
-        """
-        Convert the OWL restrictions in the graph to SHACL shapes.
-        """
-        for base_cls, prop, rtype, value in self.iter_supported_restrictions():
+    def _translate_restrictions(self) -> Graph:
+        node_shapes: dict[URIRef, BNode] = {}
+        shacl_graph = self._new_shacl_graph()
+        for base_cls, prop, rtype, value in self._iter_supported_restrictions():
 
             # One NodeShape per base class
-            if base_cls not in self.node_shapes:
+            if not (ns := node_shapes.get(base_cls)):
                 ns = BNode()
-                self.node_shapes[base_cls] = ns
-                self.shacl_graph.add((ns, RDF.type, SH.NodeShape))
-                self.shacl_graph.add((ns, SH.targetClass, base_cls))
-            else:
-                ns = self.node_shapes[base_cls]
+                node_shapes[base_cls] = ns
+                shacl_graph.add((ns, RDF.type, SH.NodeShape))
+                shacl_graph.add((ns, SH.targetClass, base_cls))
 
             ps = BNode()
-            self.shacl_graph.add((ps, RDF.type, SH.PropertyShape))
-            self.shacl_graph.add((ps, SH.path, prop))
+            shacl_graph.add((ps, RDF.type, SH.PropertyShape))
+            shacl_graph.add((ps, SH.path, prop))
 
             if rtype == OWL.someValuesFrom:
                 # Existential restriction:
                 # ∃ prop . C  →  qualifiedValueShape + qualifiedMinCount
                 qvs = BNode()
-                self.shacl_graph.add((qvs, SH["class"], value))
+                shacl_graph.add((qvs, SH["class"], value))
 
-                self.shacl_graph.add((ps, SH.qualifiedValueShape, qvs))
-                self.shacl_graph.add((ps, SH.qualifiedMinCount, Literal(1)))
+                shacl_graph.add((ps, SH.qualifiedValueShape, qvs))
+                shacl_graph.add((ps, SH.qualifiedMinCount, Literal(1)))
 
             elif rtype == OWL.hasValue:
-                self.shacl_graph.add((ps, SH.hasValue, value))
+                shacl_graph.add((ps, SH.hasValue, value))
 
             elif rtype == OWL.allValuesFrom:
                 # Universal restriction:
                 # ∀ prop . C  →  class
-                self.shacl_graph.add((ps, SH["class"], value))
+                shacl_graph.add((ps, SH["class"], value))
 
-            self.shacl_graph.add((ns, SH.property, ps))
+            shacl_graph.add((ns, SH.property, ps))
+        return shacl_graph
 
-        return self.shacl_graph
+    def _translate_disjoint_with(self) -> Graph:
+        """
+        Translate OWL disjointWith axioms into SHACL shapes with sh:not.
+        """
+        node_shapes: dict[URIRef, BNode] = {}
+        shacl_graph = self._new_shacl_graph()
+        for cls in self.owl_graph.subjects(RDF.type, OWL.Class):
+            disjoints = list(self.owl_graph.objects(cls, OWL.disjointWith))
+            if not disjoints:
+                continue
+
+            # Create a NodeShape for the class if it doesn't exist
+            assert isinstance(cls, URIRef)
+            if not (ns := node_shapes.get(cls)):
+                ns = BNode()
+                node_shapes[cls] = ns
+                shacl_graph.add((ns, RDF.type, SH.NodeShape))
+                shacl_graph.add((ns, SH.targetClass, cls))
+
+            # Create a shape that represents the disjoint classes
+            disjoint_shape = BNode()
+            shacl_graph.add((disjoint_shape, RDF.type, SH.NodeShape))
+            for disjoint_cls in disjoints:
+                shacl_graph.add((disjoint_shape, SH.targetClass, disjoint_cls))
+
+            # Add a sh:not constraint to the original shape
+            shacl_graph.add((ns, SH["not"], disjoint_shape))
+        return shacl_graph
+
+    def convert(self) -> Graph:
+        """
+        Convert the OWL logics into SHACL shapes, including both restrictions
+        and disjointness axioms.
+        """
+        shacl_graph = self._translate_restrictions()
+        shacl_graph += self._translate_disjoint_with()
+        return shacl_graph
 
 
 def owl_restrictions_to_shacl(
@@ -1402,471 +1550,3 @@ def owl_restrictions_to_shacl(
     """
     converter = _OWLToSHACLConverter(owl_graph, excluded_nodes)
     return converter.convert()
-
-
-class TrieNode:
-    def __init__(self):
-        self.children: dict[str, TrieNode] = {}
-        self.terminal = False
-
-
-class _Node:
-    __slots__ = ("_graph", "_node", "_path")
-
-    def __init__(self, node: TrieNode, path: Iterable[str], graph: Graph):
-        self._node = node
-        self._path = tuple(path)
-        self._graph = graph
-
-    def __getattr__(self, name: str):
-        if name not in self._node.children:
-            raise AttributeError(name)
-        return _Node(self._node.children[name], self._path + (name,), self._graph)
-
-    def __dir__(self):
-        if self._node.terminal:
-            return ["query", "to_query_text"]
-        return sorted(self._node.children.keys())
-
-    def query(self, fallback_to_hash: bool = False) -> list[tuple[Any, ...]]:
-        """
-        Execute a SPARQL query for this node against the bound graph.
-
-        Args:
-            fallback_to_hash (bool): If True, missing values would be filled
-                with their hash values, potentially giving the user to look
-                up the data elsewhere.
-
-        Returns:
-            list[tuple[Any, ...]]: The query results as a list of tuples.
-        """
-        qn = _QueryHolder([self], self._graph)
-        return qn.query(fallback_to_hash=fallback_to_hash)
-
-    def to_query_text(self) -> str:
-        """Generate a SPARQL query string for this node."""
-        qn = _QueryHolder([self], self._graph)
-        return qn.to_query_text()
-
-    def value(self) -> URIRef:
-        return BASE["-".join(self._path)]
-
-    def __and__(self, other: _Node | URIRef | _QueryHolder) -> _QueryHolder:
-        if isinstance(other, (_Node, URIRef)):
-            nodes = [self, other]
-        else:
-            assert isinstance(other, _QueryHolder)
-            nodes = [self] + other._nodes
-        return _QueryHolder(nodes, self._graph)
-
-    def __rand__(self, other: URIRef) -> _QueryHolder:
-        assert isinstance(other, URIRef), type(other)
-        return _QueryHolder([other, self], self._graph)
-
-
-@dataclass
-class _QueryHolder:
-    """Container for one or more query nodes bound to an RDF graph.
-
-    This helper encapsulates a collection of `_Node` instances together with
-    the RDFLib :class:`Graph` they belong to and provides a small API for
-    building and executing SPARQL queries.
-
-    Attributes
-    ----------
-    _nodes:
-        List of `_Node` instances that define the pattern of the query to be
-        generated.
-    _graph:
-        The RDFLib :class:`Graph` against which the generated query will be
-        constructed and executed.
-    """
-
-    _nodes: list[_Node]
-    _graph: Graph
-
-    def to_query_graph(self, fallback_to_hash: bool = False) -> Graph:
-        """Build the intermediate query graph for the held nodes.
-
-        Args:
-            fallback_to_hash (bool): If True, missing values would be filled
-                with their hash values, potentially giving the user to look
-                up the data elsewhere.
-
-        Returns:
-            Graph: An RDFLib :class:`Graph` representing the query structure for
-                the held nodes.
-        """
-        sw = SparqlWriter(self._graph)
-        return sw.get_query_graph(*self._nodes, fallback_to_hash=fallback_to_hash)
-
-    def to_query_text(self, fallback_to_hash: bool = False) -> str:
-        """Generate a SPARQL query string for the held nodes.
-
-        The method first builds the intermediate query graph via
-        :meth:`to_query_graph` and then converts it to a textual SPARQL
-        representation.
-
-        Args:
-            fallback_to_hash (bool): If True, missing values would be filled
-                with their hash values, potentially giving the user to look
-                up the data elsewhere.
-
-        Returns:
-            str: The generated SPARQL query string.
-        """
-        G = self.to_query_graph(fallback_to_hash=fallback_to_hash)
-        return SparqlWriter.get_query_text(G)
-
-    def query(self, fallback_to_hash: bool = False) -> list[tuple[Any, ...]]:
-        """Execute the generated SPARQL query against the stored graph.
-
-        The query text produced by :meth:`to_query_text` is run with
-        :meth:`Graph.query`, and each bound value in the result set is
-        converted to a native Python object via its ``toPython`` method.
-
-        Args:
-            fallback_to_hash (bool): If True, missing values would be filled
-                with their hash values, potentially giving the user to look
-                up the data elsewhere.
-
-        Returns:
-            list[tuple[Any, ...]]: The query results as a list of tuples.
-        """
-        text = self.to_query_text(fallback_to_hash=fallback_to_hash)
-        return [
-            tuple([a if a is None else a.toPython() for a in item])
-            for item in self._graph.query(text)
-        ]
-
-    def __and__(self, other: _Node | URIRef | _QueryHolder) -> _QueryHolder:
-        if isinstance(other, (_Node, URIRef)):
-            nodes = self._nodes + [other]
-        else:
-            assert isinstance(other, _QueryHolder)
-            nodes = self._nodes + other._nodes
-        return _QueryHolder(nodes, self._graph)
-
-    def __rand__(self, other: URIRef) -> _QueryHolder:
-        assert isinstance(other, URIRef)
-        return _QueryHolder([other] + self._nodes, self._graph)
-
-
-class Completer(_Node):
-    def __init__(self, values: Iterable[str], graph: Graph):
-        root = TrieNode()
-        for value in values:
-            node = root
-            for part in value.split("-"):
-                node = node.children.setdefault(part, TrieNode())
-            node.terminal = True
-
-        super().__init__(root, (), graph)
-
-
-def query_io_completer(graph: Graph) -> Completer:
-    """
-    Create a Completer for input/output ports in the given graph.
-
-    Args:
-        graph (Graph): An RDFLib graph containing the ontology or data to query.
-
-    Returns:
-        Completer: A Completer instance for input/output ports.
-    """
-    all_ios = []
-    for pred in ["pmd:0000066", "pmd:0000067"]:
-        query = f"""
-        PREFIX pmd: <https://w3id.org/pmd/co/PMD_>
-        SELECT ?io WHERE {{
-            ?io rdfs:subClassOf {pred} .
-        }}"""
-        for g in graph.query(query):
-            all_ios.append(g[0].split("/")[-1])
-    return Completer(all_ios, graph)
-
-
-class SparqlWriter:
-    """
-    A class for generating and executing SPARQL queries based on a graph structure.
-    """
-
-    def __init__(self, graph: Graph):
-        """
-        Initialize the SparqlWriter with a given RDFLib graph.
-
-        Args:
-            graph (Graph): An RDFLib graph containing the ontology or data to query.
-        """
-        self._graph = graph
-
-    @cached_property
-    def G(self) -> nx.DiGraph:
-        """
-        Construct a directed graph (DiGraph) representation of the ontology.
-
-        The graph is built by querying the RDFLib graph for subclass relationships
-        and OWL restrictions. Each edge in the graph represents a relationship
-        between a parent and child class, with the predicate stored as edge data.
-
-        Returns:
-            nx.DiGraph: A directed graph representing the ontology structure.
-        """
-        query = """
-        SELECT ?parent ?property ?child WHERE {
-            ?parent rdfs:subClassOf ?bnode .
-            ?bnode a owl:Restriction .
-            ?bnode owl:onProperty ?property .
-            ?bnode owl:someValuesFrom ?child .
-        }"""
-        G = nx.DiGraph()
-        for subj, pred, obj in self._graph.query(query):
-            G.add_edge(subj, obj, predicate=pred)
-        return G
-
-    def _is_io_port(self, node: URIRef) -> bool:
-        return any(
-            (node, RDFS.subClassOf, p) in self._graph
-            for p in [SNS.input_assignment, SNS.output_assignment]
-        )
-
-    def _to_qname(self, term: URIRef) -> str:
-        return self._graph.qname(term)
-
-    def _get_head_node(self, data_nodes):
-        candidates = list(self._graph.subjects(RDFS.subClassOf, SNS.process))
-        for node in nx.topological_sort(self.G):
-            if node in candidates and all(
-                nx.has_path(self.G, node, dn) for dn in data_nodes
-            ):
-                return node
-        raise ValueError("No common head node found")
-
-    def get_query_graph(self, *args, fallback_to_hash: bool = False) -> nx.DiGraph:
-        """
-        Generate a query graph based on the provided arguments.
-
-        The query graph is a directed graph (DiGraph) where nodes represent
-        data elements and edges represent relationships between them. This graph
-        can be used to generate SPARQL query text.
-
-        Args:
-            *args: A variable number of arguments representing nodes in the graph.
-                   Each argument can be an RDFLib node or a value.
-            fallback_to_hash (bool): If True, missing values would be filled
-                with their hash values, potentially giving the user to look
-                up the data elsewhere.
-
-        Returns:
-            nx.DiGraph: A directed graph representing the query structure.
-        """
-        G = nx.DiGraph()
-        data_nodes = []
-        for ii, arg in enumerate(args):
-            if isinstance(arg, _Node):
-                arg = arg.value()
-            while self._is_io_port(arg):
-                arg = next(iter(self.G.successors(arg)))
-            data_nodes.append(arg)
-            value_node = self._to_qname(data_nodes[-1] + "_value")
-            hash_node = self._to_qname(data_nodes[-1] + "_hash")
-            if fallback_to_hash:
-                G.add_node(value_node, output=string.ascii_lowercase[ii] + "_a")
-                G.add_node(hash_node, output=string.ascii_lowercase[ii] + "_b")
-            else:
-                G.add_node(value_node, output=string.ascii_lowercase[ii])
-            G.add_node(data_nodes[-1])
-            G.add_edge(self._to_qname(data_nodes[-1]), data_nodes[-1], predicate="a")
-            if fallback_to_hash:
-                G.add_edge(
-                    self._to_qname(data_nodes[-1]),
-                    value_node,
-                    predicate="rdf:value",
-                    optional=value_node,
-                )
-                G.add_edge(
-                    self._to_qname(data_nodes[-1]),
-                    hash_node + "_b",
-                    predicate=f"<{SNS.denoted_by}>",
-                    optional=hash_node,
-                )
-                G.add_edge(
-                    hash_node + "_b",
-                    hash_node,
-                    predicate="rdf:value",
-                    optional=hash_node,
-                )
-            else:
-                G.add_edge(
-                    self._to_qname(data_nodes[-1]),
-                    value_node,
-                    predicate="rdf:value",
-                )
-        if len(data_nodes) > 1:
-            head_node = self._get_head_node(data_nodes)
-            for node in data_nodes:
-                path = nx.shortest_path(self.G, head_node, node)
-                assert len(path) > 1
-                for u, v in itertools.pairwise(path):
-                    if not self.G.has_edge(u, v):
-                        u, v = v, u
-                    G.add_edge(
-                        self._to_qname(u),
-                        self._to_qname(v),
-                        predicate=self.G.edges[u, v]["predicate"],
-                    )
-        return G
-
-    @staticmethod
-    def get_query_text(G: nx.DiGraph) -> str:
-        """
-        Convert a query graph into SPARQL query text.
-
-        This method takes a directed graph (DiGraph) representing a query structure
-        and generates the corresponding SPARQL query text.
-
-        Args:
-            G (nx.DiGraph): A directed graph representing the query structure.
-
-        Returns:
-            str: The SPARQL query text.
-        """
-
-        def _to_sparql_line(subj, pred, obj):
-            subj, obj = [
-                f"<{e}>" if isinstance(e, URIRef) else f"?{to_identifier(e)}"
-                for e in [subj, obj]
-            ]
-            pred = (
-                f"<{data['predicate']}>"
-                if isinstance(data["predicate"], URIRef)
-                else data["predicate"]
-            )
-            return f"{subj} {pred} {obj} ."
-
-        output_with_ind = defaultdict(list)
-        for key, value in dict(
-            sorted(
-                {
-                    data["output"]: f"?{to_identifier(node)}"
-                    for node, data in G.nodes.data()
-                    if "output" in data
-                }.items()
-            )
-        ).items():
-            output_with_ind[key.split("_")[0]].append(value)
-        select_line = "SELECT"
-        for key, value in output_with_ind.items():
-            if len(value) == 1:
-                select_line += " " + value[0]
-            else:
-                select_line += " (COALESCE(" + ", ".join(value) + f") AS ?{key})"
-        select_line += " WHERE {"
-        optional_dict = defaultdict(list)
-        lines = [select_line]
-        for subj, obj, data in G.edges.data():
-            if "optional" in data:
-                optional_dict[data["optional"]].append(
-                    _to_sparql_line(subj, data["predicate"], obj)
-                )
-            else:
-                lines.append("  " + _to_sparql_line(subj, data["predicate"], obj))
-        if len(optional_dict) > 0:
-            for o_line in optional_dict.values():
-                lines.append("  OPTIONAL { " + "\n".join(o_line) + " }")
-        lines.append("}")
-        return "\n".join(lines)
-
-
-def request_values(wf_dict: dict, graph: Graph) -> dict:
-    """
-    Given a workflow dictionary and an RDF graph, this function
-    populates the workflow dictionary with values extracted from the graph
-    based on hash identifiers.
-
-    Args:
-        wf_dict (dict): The workflow dictionary to populate.
-        graph (Graph): The RDF graph containing data nodes.
-
-    Returns:
-        dict: The updated workflow dictionary with populated values.
-    """
-    G = serialize_and_convert_to_networkx(wf_dict)
-
-    # Collect all hashes that need values, along with their target locations.
-    hash_nodes: list[dict[str, Any]] = []
-    hashes: set[str] = set()
-
-    for node, data in G.nodes.data():
-        if data.get("step") == "node":
-            continue
-        if "hash" in data and "value" not in data:
-            node_hash = data["hash"]
-            hashes.add(node_hash)
-            keys = node.split("-")[1:]
-            hash_nodes.append(
-                {
-                    "hash": node_hash,
-                    "keys": keys,
-                }
-            )
-
-    # If there are no hashes to resolve, return early.
-    if not hashes:
-        return wf_dict
-
-    # Build a single SPARQL query that retrieves values for all hashes at once.
-    values_str = " ".join(f'"{h}"' for h in hashes)
-    query = f"""
-    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-    PREFIX iao: <http://purl.obolibrary.org/obo/IAO_>
-    SELECT ?h ?v WHERE {{
-        ?h_bnode rdf:value ?h .
-        ?data_node iao:0000235 ?h_bnode .
-        ?data_node rdf:value ?v .
-        VALUES ?h {{ {values_str} }}
-    }}
-    """
-
-    # Execute the batched query and build a mapping from hash to value.
-    hash_to_value: dict[str, Any] = {}
-    for row in graph.query(query):
-        h_val = row[0].toPython()
-        v_val = row[1].toPython()
-        # Preserve existing behavior: only the first value per hash is used.
-        if h_val not in hash_to_value:
-            hash_to_value[h_val] = v_val
-
-    # Populate wf_dict with the retrieved values.
-    for item in hash_nodes:
-        h = item["hash"]
-        keys = item["keys"]
-        if h not in hash_to_value:
-            continue
-        value = hash_to_value[h]
-        if len(keys) == 3:
-            wf_dict["nodes"][keys[0]][keys[1]][keys[2]]["value"] = value
-        elif len(keys) == 2:
-            wf_dict[keys[0]][keys[1]]["value"] = value
-    return wf_dict
-
-
-def label_to_uri(graph: Graph, label: str) -> list[URIRef]:
-    """
-    Convert a human-readable label to its corresponding URIRef in the graph.
-
-    Args:
-        graph (Graph): The RDF graph to query.
-        label (str): The human-readable label or URIRef.
-
-    Returns:
-        list[URIRef]: The corresponding URIs from the graph.
-    """
-    query = """SELECT ?s
-    WHERE {
-      ?s rdfs:label ?label .
-      ?s a owl:Class .
-    }"""
-    result = list(graph.query(query, initBindings={"label": Literal(label)}))
-    assert len(result) > 0, f"No result found for {label}"
-    return [r[0] for r in result]
