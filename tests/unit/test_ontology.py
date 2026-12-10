@@ -1595,9 +1595,7 @@ class TestControlFlow(unittest.TestCase):
                 ("inputs", "y"),
                 ("outputs", "z" if wf is cf_wf_if else "y"),
             ):
-                cls = onto.BASE[
-                    f"W_{wf.__name__}-{control}-body-{direction}-{port}"
-                ]
+                cls = onto.BASE[f"W_{wf.__name__}-{control}-body-{direction}-{port}"]
                 self.assertIn((cls, RDF.type, OWL.Class), graph)
                 self.assertIsNone(graph.value(cls, onto.SNS.has_parameter_position))
                 self.assertIn((cls, onto.SNS.parameter_position, Literal(0)), graph)
