@@ -1453,6 +1453,43 @@ def cf_wf_if(x):
 
 
 @fr.workflow
+def cf_wf_elif(x):
+    if cf_cond(x):
+        y = cf_f(x)
+    elif cf_cond(x):
+        y = cf_body(x)
+    else:
+        y = cf_after(x)
+    return y
+
+
+@fr.workflow
+def cf_wf_nested_if(x):
+    if cf_cond(x):
+        if cf_cond(x):
+            y = cf_f(x)
+        else:
+            y = cf_body(x)
+    else:
+        y = cf_after(x)
+    return y
+
+
+@fr.workflow
+def cf_wf_nested_elif(x):
+    if cf_cond(x):
+        y = cf_f(x)
+    else:
+        if cf_cond(x):
+            y = cf_f(x)
+        elif cf_cond(x):
+            y = cf_body(x)
+        else:
+            y = cf_after(x)
+    return y
+
+
+@fr.workflow
 def cf_wf_no_else(x):
     y = cf_f(x)
     if cf_cond(y):
@@ -1531,7 +1568,7 @@ class TestControlFlow(unittest.TestCase):
 
     def test_selected_source_in_abox_only(self):
         examples = (
-            (cf_wf_if, 1, "if_0-outputs-z", "if_0-body_0-outputs-z"),
+            (cf_wf_if, 1, "if_0-outputs-z", "if_0-body-outputs-z"),
             (cf_wf_if, 10, "if_0-outputs-z", "if_0-else_body-outputs-z"),
             (cf_wf_while, 1, "while_0-outputs-y", "while_0-body-outputs-y"),
             (cf_wf_while, 10, "while_0-outputs-y", "while_0-inputs-y"),
@@ -1558,9 +1595,8 @@ class TestControlFlow(unittest.TestCase):
                 ("inputs", "y"),
                 ("outputs", "z" if wf is cf_wf_if else "y"),
             ):
-                body = "body_0" if wf is cf_wf_if else "body"
                 cls = onto.BASE[
-                    f"W_{wf.__name__}-{control}-{body}-{direction}-{port}"
+                    f"W_{wf.__name__}-{control}-body-{direction}-{port}"
                 ]
                 self.assertIn((cls, RDF.type, OWL.Class), graph)
                 self.assertIsNone(graph.value(cls, onto.SNS.has_parameter_position))
@@ -1572,6 +1608,78 @@ class TestControlFlow(unittest.TestCase):
                 instances = list(graph.subjects(RDF.type, cls))
                 self.assertTrue(instances)
                 self.assertNotIn(cls, instances)
+
+    def test_elif_is_rejected(self):
+        for wf in (cf_wf_elif, cf_wf_nested_elif):
+            recipe = wf.flowrep_recipe
+            for source in (recipe, fr.wfms.run_recipe(recipe, x=1)):
+                with (
+                    self.subTest(workflow=wf.__name__, source=type(source).__name__),
+                    self.assertRaisesRegex(NotImplementedError, "elif.*not supported"),
+                ):
+                    onto.get_knowledge_graph(source)
+
+    def test_single_if_case_has_unnumbered_recipe_parts(self):
+        graph = onto.get_knowledge_graph(cf_wf_if.flowrep_recipe, prefix="W")
+        for name, kind in (
+            ("condition", onto.SNS.condition_node),
+            ("body", onto.SNS.if_node),
+            ("else_body", onto.SNS.else_node),
+        ):
+            self.assertIn(
+                (onto.BASE[f"W_cf_wf_if-if_0-{name}"], RDFS.subClassOf, kind), graph
+            )
+
+    def test_single_if_preserves_conflicting_custom_branch_label(self):
+        recipe = cf_wf_if.flowrep_recipe
+        control = recipe.nodes["if_0"]
+        old_else = control.else_case.label
+        input_edges = {
+            (
+                fr.schemas.TargetHandle(node="body", port=target.port)
+                if target.node == old_else
+                else target
+            ): source
+            for target, source in control.input_edges.items()
+        }
+        output_edges = {
+            target: [
+                (
+                    fr.schemas.SourceHandle(node="body", port=source.port)
+                    if source.node == old_else
+                    else source
+                )
+                for source in sources
+            ]
+            for target, sources in control.prospective_output_edges.items()
+        }
+        control = control.model_copy(
+            update={
+                "else_case": control.else_case.model_copy(update={"label": "body"}),
+                "input_edges": input_edges,
+                "prospective_output_edges": output_edges,
+            }
+        )
+        recipe = recipe.model_copy(update={"nodes": recipe.nodes | {"if_0": control}})
+        for x in (1, 10):
+            g = onto.get_knowledge_graph(fr.wfms.run_recipe(recipe, x=x), prefix="W")
+            for name, kind in (
+                ("body_0", onto.SNS.if_node),
+                ("body", onto.SNS.else_node),
+            ):
+                self.assertIn(
+                    (onto.BASE[f"W_cf_wf_if-if_0-{name}"], RDFS.subClassOf, kind), g
+                )
+                expected = int((x == 1) == (kind == onto.SNS.if_node))
+                self.assertEqual(len(self._instances_of_kind(g, kind)), expected)
+
+    def test_nested_if_is_supported(self):
+        for x in (1, 10):
+            g = self._kg(cf_wf_nested_if, x=x)
+            self.assertEqual(
+                len(list(g.subjects(RDFS.subClassOf, onto.SNS.if_else_node))), 2
+            )
+            self.assertTrue(onto.validate_values(g)[0])
 
     def _assert_downstream(self, g, wf, control, port, input_value, output_value):
         prefix = f"W_{wf.__name__}"

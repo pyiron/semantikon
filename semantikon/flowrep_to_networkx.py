@@ -885,6 +885,7 @@ class _GraphBuilder:
         r_name: Node,
         a_name: ANode,
         branches: dict[str, tuple[fr.schemas.NodeRecipe, str]],
+        names: dict[str, str] | None = None,
     ) -> tuple[dict[str, Callable[[str], AIO]], dict[str, Callable[[str], AIO]]]:
         """
         Add the condition and body nodes of an if/else or a while node.
@@ -899,23 +900,26 @@ class _GraphBuilder:
             r_name: The recipe node of the flow control node.
             a_name: The instance node of the flow control node.
             branches: The recipe and the node type for each label.
+            names: Optional graph names keyed by the original recipe labels.
 
         Returns:
             The input and output port resolvers of the instances, by the label
             under which they are recorded in the node data.
         """
+        names = names or {}
         executed = bool(node_data.nodes)
         instances: dict[str, tuple[str, ANode, fr.schemas.NodeData]] = {}
         for label, (recipe, node_type) in branches.items():
             data = fr.retrospective.datastructures.recipe2data(recipe)
-            a_node = ANode(name=label, owner=a_name)
-            self._add_body(data, Node(name=label, owner=r_name), a_node, node_type)
+            name = names.get(label, label)
+            a_node = ANode(name=name, owner=a_name)
+            self._add_body(data, Node(name=name, owner=r_name), a_node, node_type)
         self.A.remove_nodes_from(
             [
                 n
                 for n in self.A.nodes
                 if any(
-                    _descends_from(n, ANode(name=label, owner=a_name))
+                    _descends_from(n, ANode(name=names.get(label, label), owner=a_name))
                     for label in branches
                 )
             ]
@@ -941,10 +945,11 @@ class _GraphBuilder:
                     if isinstance(node_data, fr.schemas.WhileData)
                     else (data_label, "0")
                 )
-                a_node = ANode(name=label, owner=a_name, counter=int(counter))
+                name = names.get(label, label)
+                a_node = ANode(name=name, owner=a_name, counter=int(counter))
                 self._add_body(
                     data,
-                    Node(name=label, owner=r_name),
+                    Node(name=name, owner=r_name),
                     a_node,
                     branches[label][1],
                 )
@@ -1012,22 +1017,36 @@ class _GraphBuilder:
         self, node_data: fr.schemas.IfData, r_name: Node, a_name: ANode
     ) -> None:
         """
-        An if/else node is made of one condition node and one body node for each
-        case, and of an else node. The data of its output is the same as the
-        data of the output of the body which was run, or, if no case was taken
-        and there is no else node, of the input with the same label.
+        An if/else node has one condition, one body, and optionally an else node.
+        Its output data is the same as the output of the body which ran, or,
+        if no case was taken and there is no else node, the matching input.
         """
         recipe = node_data.recipe
+        if len(recipe.cases) > 1:
+            raise NotImplementedError(
+                f"elif is not supported in {r_name}; use nested if/else nodes."
+            )
         branches: dict[str, tuple[fr.schemas.NodeRecipe, str]] = {}
         for case in recipe.cases:
             branches[case.condition.label] = (case.condition.recipe, CONDITION)
             branches[case.body.label] = (case.body.recipe, IF)
         if recipe.else_case is not None:
             branches[recipe.else_case.label] = (recipe.else_case.recipe, ELSE)
-        a_inputs, a_outputs = self._add_branches(node_data, r_name, a_name, branches)
+        names = {}
+        if recipe.cases:
+            case = recipe.cases[0]
+            for label, original, name in (
+                (case.condition.label, "condition_0", "condition"),
+                (case.body.label, "body_0", "body"),
+            ):
+                if label == original and name not in branches:
+                    names[label] = name
+        a_inputs, a_outputs = self._add_branches(
+            node_data, r_name, a_name, branches, names
+        )
 
         def r_child(label: str) -> Node:
-            return Node(owner=r_name, name=label)
+            return Node(owner=r_name, name=names.get(label, label))
 
         outputs = list(recipe.outputs)
         for target, input_source in recipe.input_edges.items():
