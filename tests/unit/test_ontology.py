@@ -1661,6 +1661,7 @@ class TestControlFlow(unittest.TestCase):
         recipe = recipe.model_copy(update={"nodes": recipe.nodes | {"if_0": control}})
         for x in (1, 10):
             g = onto.get_knowledge_graph(fr.wfms.run_recipe(recipe, x=x), prefix="W")
+            self.assertEqual(kgf.kg2recipe(g), recipe)
             for name, kind in (
                 ("body_0", onto.SNS.if_node),
                 ("body", onto.SNS.else_node),

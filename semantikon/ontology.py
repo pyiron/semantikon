@@ -94,6 +94,15 @@ class SNS:
     body_node: URIRef = BASE["BodyNode"]
     has_possible_part: URIRef = BASE["hasPossiblePart"]
     parameter_position: URIRef = BASE["parameterPosition"]
+    recipe_label: URIRef = BASE["recipeLabel"]
+    recipe_type: URIRef = BASE["recipeType"]
+    recipe_port: URIRef = BASE["recipePort"]
+    recipe_description: URIRef = BASE["recipeDescription"]
+    recipe_constant: URIRef = BASE["recipeConstant"]
+    recipe_structure: URIRef = BASE["recipeStructure"]
+    condition_output: URIRef = BASE["conditionOutput"]
+    recipe_sources: URIRef = BASE["recipeSources"]
+    recipe_connection: URIRef = BASE["recipeConnection"]
 
 
 _NODE_TYPE_CLASSES: dict[str, URIRef] = {
@@ -601,6 +610,25 @@ def _wf_node_to_graph(
             )
     if t_box:
         node = BASE[G.t_ns + node_name]
+        for key, prop in (
+            ("recipe_label", SNS.recipe_label),
+            ("recipe_type", SNS.recipe_type),
+            ("recipe_description", SNS.recipe_description),
+            ("recipe_structure", SNS.recipe_structure),
+            ("condition_output", SNS.condition_output),
+        ):
+            if key in data:
+                g.add((prop, RDF.type, OWL.AnnotationProperty))
+                g.add((node, prop, Literal(data[key])))
+        if "recipe_constant" in data:
+            g.add((SNS.recipe_constant, RDF.type, OWL.AnnotationProperty))
+            g.add(
+                (
+                    node,
+                    SNS.recipe_constant,
+                    _constant_to_literal(data["recipe_constant"]),
+                )
+            )
         for io in [G.predecessors(node_name), G.successors(node_name)]:
             for item in io:
                 g += _to_owl_restriction(
@@ -1017,6 +1045,9 @@ def _wf_io_to_graph(
     g = _get_bound_graph()
     g.add((node, SNS.local_identifier, Literal(node_name.port)))
     if t_box:
+        if "recipe_port" in data:
+            g.add((SNS.recipe_port, RDF.type, OWL.AnnotationProperty))
+            g.add((node, SNS.recipe_port, Literal(data["recipe_port"])))
         g += _to_owl_restriction(node, has_specified_io, data_node)
         g.add((node, RDFS.label, Literal(str(node_name))))
         g.add((node, RDFS.subClassOf, io_assignment))
@@ -1096,7 +1127,10 @@ def _is_conditional_part(G: SemantikonDiGraph, node: Node) -> bool:
     return (
         owner is not None
         and owner in G.nodes
-        and G.nodes[owner].get("type") in ("if_else", "while")
+        and (
+            G.nodes[owner].get("type") in ("if_else", "while")
+            or G.nodes[owner].get("recipe_type") in ("if", "while")
+        )
     )
 
 
@@ -1190,6 +1224,38 @@ def _nx_to_kg(G: SemantikonRecipeGraph | SemantikonInstanceGraph, t_box: bool) -
                 t_box=t_box,
             )
 
+    if t_box:
+        if any(data.get("recipe_structure") for _, data in G.nodes.data()):
+            g.add((SNS.recipe_connection, RDF.type, OWL.AnnotationProperty))
+            for source, target in G.edges:
+                if isinstance(source, IO) and isinstance(target, IO):
+                    g.add(
+                        (
+                            BASE[G.t_ns + target],
+                            SNS.recipe_connection,
+                            BASE[G.t_ns + source],
+                        )
+                    )
+        for target in G.nodes:
+            sources = sorted(
+                (
+                    (edge["recipe_order"], BASE[G.t_ns + source])
+                    for source, _, edge in G.in_edges(target, data=True)
+                    if "recipe_order" in edge
+                ),
+                key=lambda pair: pair[0],
+            )
+            if sources:
+                target_uri = BASE[G.t_ns + target]
+                key = sha256(str((target_uri, sources)).encode("utf-8")).hexdigest()
+                head: URIRef | BNode = RDF.nil
+                for index in reversed(range(len(sources))):
+                    item = BNode(f"recipe_sources_{key}_{index}")
+                    g.add((item, RDF.first, sources[index][1]))
+                    g.add((item, RDF.rest, head))
+                    head = item
+                g.add((SNS.recipe_sources, RDF.type, OWL.AnnotationProperty))
+                g.add((target_uri, SNS.recipe_sources, head))
     g += _parse_precedes(G=G, t_box=t_box)
     return g
 

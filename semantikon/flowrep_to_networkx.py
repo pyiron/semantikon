@@ -625,6 +625,20 @@ class _GraphBuilder:
             metadata["function"] = function_data
         if node_type is not None:
             metadata["type"] = node_type
+            metadata["recipe_type"] = node_data.recipe.type.value
+            if isinstance(node_data, fr.schemas.ConstantData):
+                metadata["recipe_constant"] = node_data.recipe.constant
+        if isinstance(node_data, (fr.schemas.IfData, fr.schemas.WhileData)):
+            metadata["recipe_structure"] = True
+            case = (
+                node_data.recipe.cases[0]
+                if isinstance(node_data, fr.schemas.IfData)
+                else node_data.recipe.case
+            )
+            if case.condition_output is not None:
+                metadata["condition_output"] = case.condition_output
+        if node_data.recipe.description is not None:
+            metadata["recipe_description"] = node_data.recipe.description
         self.R.add_node(r_name, **metadata)
         self.A.add_node(a_name, recipe=r_name)
 
@@ -645,7 +659,10 @@ class _GraphBuilder:
         for position, (raw_label, port) in enumerate(node_data.output_ports.items()):
             label = output_labels[position] if raw_label == "output_0" else raw_label
             r_out = Output(node=r_name, port=label)
-            self.R.add_node(r_out, **_io_attrs(position, port))
+            io_data = _io_attrs(position, port)
+            if label != raw_label:
+                io_data["recipe_port"] = raw_label
+            self.R.add_node(r_out, **io_data)
             self.R.add_edge(r_name, r_out)
             a_out = AOutput(node=a_name, port=label)
             self._add_a_io(a_out, r_out, port)
@@ -914,6 +931,7 @@ class _GraphBuilder:
             name = names.get(label, label)
             a_node = ANode(name=name, owner=a_name)
             self._add_body(data, Node(name=name, owner=r_name), a_node, node_type)
+            self.R.nodes[Node(name=name, owner=r_name)]["recipe_label"] = label
         self.A.remove_nodes_from(
             [
                 n
@@ -1053,10 +1071,11 @@ class _GraphBuilder:
             self.R.add_edge(
                 Input(node=r_name, port=input_source.port),
                 Input(node=r_child(target.node), port=target.port),
+                recipe_order=0,
             )
         for target, sources in recipe.prospective_output_edges.items():
             r_out = Output(node=r_name, port=_output_port_label(target.port, outputs))
-            for source in sources:
+            for position, source in enumerate(sources):
                 self.R.add_edge(
                     Output(
                         node=r_child(source.node),
@@ -1065,6 +1084,7 @@ class _GraphBuilder:
                         ),
                     ),
                     r_out,
+                    recipe_order=position,
                 )
         passes_through = recipe.else_case is None
         if passes_through:
@@ -1103,6 +1123,7 @@ class _GraphBuilder:
             self.R.add_edge(
                 Input(node=r_name, port=input_source.port),
                 Input(node=r_child(target.node), port=target.port),
+                recipe_order=0,
             )
         for target, source in recipe.output_edges.items():
             port = _output_port_label(target.port, outputs)
@@ -1112,6 +1133,7 @@ class _GraphBuilder:
                     port=_output_port_label(source.port, body_outputs),
                 ),
                 Output(node=r_name, port=port),
+                recipe_order=0,
             )
             self.R.add_edge(
                 Input(node=r_name, port=target.port),
@@ -1591,6 +1613,15 @@ class _HashGraph:
         Python version, and non-serializable runtime values.
         """
         G_tmp = nx.DiGraph()
+        recipe = G.recipe_graph
+        has_control = any(
+            data.get("recipe_structure") for _, data in recipe.nodes.data()
+        )
+        recipe_hash = (
+            self._get_graph_hash(recipe, with_global_inputs=False)
+            if has_control and isinstance(G, SemantikonInstanceGraph)
+            else None
+        )
 
         for node in G.nodes:
             attrs = {}
@@ -1605,13 +1636,37 @@ class _HashGraph:
                     attrs["value"] = data["default"]
             if isinstance(node, IO):
                 attrs["port"] = node.port
+            if has_control:
+                for key in (
+                    "recipe_label",
+                    "recipe_type",
+                    "recipe_port",
+                    "recipe_description",
+                    "recipe_constant",
+                    "recipe_structure",
+                    "condition_output",
+                ):
+                    if key in data:
+                        attrs[key] = data[key]
+                if recipe_hash is not None:
+                    attrs["recipe_hash"] = recipe_hash
             G_tmp.add_node(node, canon=self._canonical_json(attrs))
-        for u, v in G.edges:
-            G_tmp.add_edge(u, v)
+        for u, v, data in G.edges(data=True):
+            if has_control:
+                G_tmp.add_edge(
+                    u,
+                    v,
+                    canon=self._canonical_json(
+                        {"recipe_order": data.get("recipe_order")}
+                    ),
+                )
+            else:
+                G_tmp.add_edge(u, v)
 
         return nx.algorithms.graph_hashing.weisfeiler_lehman_graph_hash(
             G_tmp,
             node_attr="canon",
+            edge_attr="canon" if has_control else None,
         )
 
 
