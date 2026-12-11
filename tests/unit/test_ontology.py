@@ -1421,5 +1421,354 @@ class TestOntology(unittest.TestCase):
             self.assertNotIn("-outputs-", str(obj))
 
 
+@fr.atomic
+def cf_f(x):
+    return x + 1
+
+
+@fr.atomic
+def cf_cond(x):
+    return x < 5
+
+
+@fr.atomic
+def cf_body(x):
+    return x + 2
+
+
+@fr.atomic
+def cf_after(x):
+    return x * 2
+
+
+@fr.workflow
+def cf_wf_if(x):
+    y = cf_f(x)
+    if cf_cond(y):
+        z = cf_f(y)
+    else:
+        z = cf_body(y)
+    result = cf_after(z)
+    return result
+
+
+@fr.workflow
+def cf_wf_elif(x):
+    if cf_cond(x):
+        y = cf_f(x)
+    elif cf_cond(x):
+        y = cf_body(x)
+    else:
+        y = cf_after(x)
+    return y
+
+
+@fr.workflow
+def cf_wf_nested_if(x):
+    if cf_cond(x):
+        if cf_cond(x):
+            y = cf_f(x)
+        else:
+            y = cf_body(x)
+    else:
+        y = cf_after(x)
+    return y
+
+
+@fr.workflow
+def cf_wf_nested_elif(x):
+    if cf_cond(x):
+        y = cf_f(x)
+    else:
+        if cf_cond(x):
+            y = cf_f(x)
+        elif cf_cond(x):
+            y = cf_body(x)
+        else:
+            y = cf_after(x)
+    return y
+
+
+@fr.workflow
+def cf_wf_no_else(x):
+    y = cf_f(x)
+    if cf_cond(y):
+        y = cf_body(y)
+    result = cf_after(y)
+    return result
+
+
+@fr.workflow
+def cf_wf_while(x):
+    y = cf_f(x)
+    while cf_cond(y):
+        y = cf_body(y)
+    result = cf_after(y)
+    return result
+
+
+class TestControlFlow(unittest.TestCase):
+    @staticmethod
+    def _kg(wf, **kwargs):
+        data = fr.wfms.run_recipe(wf.flowrep_recipe, **kwargs)
+        return onto.get_knowledge_graph(data, prefix="W")
+
+    def _same_as_count(self, g):
+        return len(list(g.triples((None, OWL.sameAs, None))))
+
+    def _instances_of_kind(self, g, kind):
+        classes = list(g.subjects(RDFS.subClassOf, kind))
+        self.assertEqual(len(classes), 1)
+        return list(g.subjects(RDF.type, classes[0]))
+
+    def test_recipe_does_not_depend_on_execution(self):
+        for wf in (cf_wf_if, cf_wf_no_else, cf_wf_while):
+            recipe = onto.get_knowledge_graph(wf.flowrep_recipe, include_a_box=False)
+            for x in ((1,) if wf is cf_wf_no_else else (1, 10)):
+                data = fr.wfms.run_recipe(wf.flowrep_recipe, x=x)
+                executed = onto.get_knowledge_graph(data, include_a_box=False)
+                self.assertTrue(compare.isomorphic(recipe, executed), (wf, x))
+
+            control_kind = (
+                onto.SNS.while_node if wf is cf_wf_while else onto.SNS.if_else_node
+            )
+            parent = next(recipe.subjects(RDFS.subClassOf, control_kind))
+            parts = list(recipe.objects(parent, onto.SNS.has_possible_part))
+            self.assertGreaterEqual(len(parts), 2)
+            self.assertIn(
+                (onto.SNS.has_possible_part, RDF.type, OWL.AnnotationProperty), recipe
+            )
+            for restriction in recipe.objects(parent, RDFS.subClassOf):
+                if (restriction, OWL.onProperty, onto.SNS.has_part) in recipe:
+                    self.assertNotIn(
+                        recipe.value(restriction, OWL.someValuesFrom), parts
+                    )
+
+    def test_only_executed_control_parts_are_instances(self):
+        for x, if_count, else_count in ((1, 1, 0), (10, 0, 1)):
+            g = self._kg(cf_wf_if, x=x)
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.condition_node)), 1
+            )
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.if_node)), if_count
+            )
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.else_node)), else_count
+            )
+        for x, condition_count, body_count in ((1, 3, 2), (10, 1, 0)):
+            g = self._kg(cf_wf_while, x=x)
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.condition_node)),
+                condition_count,
+            )
+            self.assertEqual(
+                len(self._instances_of_kind(g, onto.SNS.body_node)), body_count
+            )
+
+    def test_selected_source_in_abox_only(self):
+        examples = (
+            (cf_wf_if, 1, "if_0-outputs-z", "if_0-body-outputs-z"),
+            (cf_wf_if, 10, "if_0-outputs-z", "if_0-else_body-outputs-z"),
+            (cf_wf_while, 1, "while_0-outputs-y", "while_0-body-outputs-y"),
+            (cf_wf_while, 10, "while_0-outputs-y", "while_0-inputs-y"),
+        )
+        for wf, x, output, source in examples:
+            data = fr.wfms.run_recipe(wf.flowrep_recipe, x=x)
+            g = onto.get_knowledge_graph(data, prefix="W", include_t_box=False)
+            prefix = f"W_{wf.__name__}-"
+            output_port = next(g.subjects(RDF.type, onto.BASE[prefix + output]))
+            output_data = g.value(output_port, onto.SNS.has_participant)
+            sources = {
+                g.value(port, onto.SNS.has_participant)
+                for port in g.subjects(RDF.type, onto.BASE[prefix + source])
+            }
+            self.assertEqual(len(list(g.objects(output_data, OWL.sameAs))), 1)
+            self.assertIn(g.value(output_data, OWL.sameAs), sources)
+            self.assertFalse(list(g.triples((None, RDFS.subClassOf, None))))
+
+    def test_control_flow_port_positions_are_class_annotations(self):
+        for wf, control in ((cf_wf_if, "if_0"), (cf_wf_while, "while_0")):
+            data = fr.wfms.run_recipe(wf.flowrep_recipe, x=1)
+            graph = onto.get_knowledge_graph(data, prefix="W")
+            for direction, port in (
+                ("inputs", "y"),
+                ("outputs", "z" if wf is cf_wf_if else "y"),
+            ):
+                cls = onto.BASE[f"W_{wf.__name__}-{control}-body-{direction}-{port}"]
+                self.assertIn((cls, RDF.type, OWL.Class), graph)
+                self.assertIsNone(graph.value(cls, onto.SNS.has_parameter_position))
+                self.assertIn((cls, onto.SNS.parameter_position, Literal(0)), graph)
+                self.assertIn(
+                    (onto.SNS.parameter_position, RDF.type, OWL.AnnotationProperty),
+                    graph,
+                )
+                instances = list(graph.subjects(RDF.type, cls))
+                self.assertTrue(instances)
+                self.assertNotIn(cls, instances)
+
+    def test_elif_is_rejected(self):
+        for wf in (cf_wf_elif, cf_wf_nested_elif):
+            recipe = wf.flowrep_recipe
+            for source in (recipe, fr.wfms.run_recipe(recipe, x=1)):
+                with (
+                    self.subTest(workflow=wf.__name__, source=type(source).__name__),
+                    self.assertRaisesRegex(NotImplementedError, "elif.*not supported"),
+                ):
+                    onto.get_knowledge_graph(source)
+
+    def test_single_if_case_has_unnumbered_recipe_parts(self):
+        graph = onto.get_knowledge_graph(cf_wf_if.flowrep_recipe, prefix="W")
+        for name, kind in (
+            ("condition", onto.SNS.condition_node),
+            ("body", onto.SNS.if_node),
+            ("else_body", onto.SNS.else_node),
+        ):
+            self.assertIn(
+                (onto.BASE[f"W_cf_wf_if-if_0-{name}"], RDFS.subClassOf, kind), graph
+            )
+
+    def test_single_if_preserves_conflicting_custom_branch_label(self):
+        recipe = cf_wf_if.flowrep_recipe
+        control = recipe.nodes["if_0"]
+        old_else = control.else_case.label
+        input_edges = {
+            (
+                fr.schemas.TargetHandle(node="body", port=target.port)
+                if target.node == old_else
+                else target
+            ): source
+            for target, source in control.input_edges.items()
+        }
+        output_edges = {
+            target: [
+                (
+                    fr.schemas.SourceHandle(node="body", port=source.port)
+                    if source.node == old_else
+                    else source
+                )
+                for source in sources
+            ]
+            for target, sources in control.prospective_output_edges.items()
+        }
+        control = control.model_copy(
+            update={
+                "else_case": control.else_case.model_copy(update={"label": "body"}),
+                "input_edges": input_edges,
+                "prospective_output_edges": output_edges,
+            }
+        )
+        recipe = recipe.model_copy(update={"nodes": recipe.nodes | {"if_0": control}})
+        for x in (1, 10):
+            g = onto.get_knowledge_graph(fr.wfms.run_recipe(recipe, x=x), prefix="W")
+            self.assertEqual(kgf.kg2recipe(g), recipe)
+            for name, kind in (
+                ("body_0", onto.SNS.if_node),
+                ("body", onto.SNS.else_node),
+            ):
+                self.assertIn(
+                    (onto.BASE[f"W_cf_wf_if-if_0-{name}"], RDFS.subClassOf, kind), g
+                )
+                expected = int((x == 1) == (kind == onto.SNS.if_node))
+                self.assertEqual(len(self._instances_of_kind(g, kind)), expected)
+
+    def test_nested_if_is_supported(self):
+        for x in (1, 10):
+            g = self._kg(cf_wf_nested_if, x=x)
+            self.assertEqual(
+                len(list(g.subjects(RDFS.subClassOf, onto.SNS.if_else_node))), 2
+            )
+            self.assertTrue(onto.validate_values(g)[0])
+
+    def _assert_downstream(self, g, wf, control, port, input_value, output_value):
+        prefix = f"W_{wf.__name__}"
+
+        def instance(name):
+            nodes = list(g.subjects(RDF.type, onto.BASE[f"{prefix}-{name}"]))
+            self.assertEqual(len(nodes), 1, name)
+            return nodes[0]
+
+        control_output = instance(f"{control}_0-outputs-{port}")
+        downstream_input = instance("cf_after_0-inputs-x")
+        downstream_output = instance("cf_after_0-outputs-output")
+        workflow_output = instance("outputs-result")
+        control_data = g.value(control_output, onto.SNS.has_participant)
+        result_data = g.value(downstream_output, onto.SNS.has_participant)
+        self.assertIsNotNone(control_data)
+        self.assertIsNotNone(result_data)
+        self.assertIn((downstream_input, onto.SNS.has_participant, control_data), g)
+        self.assertIn((control_data, onto.SNS.has_value, Literal(input_value)), g)
+        self.assertTrue(list(g.objects(control_data, OWL.sameAs)))
+        self.assertIn((workflow_output, onto.SNS.has_participant, result_data), g)
+        self.assertIn((result_data, onto.SNS.has_value, Literal(output_value)), g)
+
+    def test_shared_class_references(self):
+        g = self._kg(cf_wf_if, x=1)
+        for cls in (
+            onto.SNS.if_else_node,
+            onto.SNS.condition_node,
+            onto.SNS.if_node,
+            onto.SNS.else_node,
+        ):
+            self.assertEqual(list(g.predicate_objects(cls)), [])
+            self.assertTrue(list(g.subjects(RDFS.subClassOf, cls)))
+        self.assertEqual(
+            len(list(g.subjects(RDFS.subClassOf, onto.SNS.if_else_node))), 1
+        )
+        self.assertEqual(len(list(g.objects(None, OWL.equivalentClass))), 1)
+        self.assertNotIn((onto.SNS.while_node, RDF.type, OWL.Class), g)
+
+    def test_if_else(self):
+        for x, input_value, output_value in ((1, 3, 6), (10, 13, 26)):
+            g = self._kg(cf_wf_if, x=x)
+            self.assertEqual(self._same_as_count(g), 1)
+            self._assert_downstream(g, cf_wf_if, "if", "z", input_value, output_value)
+            self.assertTrue(onto.validate_values(g)[0])
+
+    def test_no_else(self):
+        g = self._kg(cf_wf_no_else, x=1)
+        self.assertEqual(self._same_as_count(g), 1)
+        self._assert_downstream(g, cf_wf_no_else, "if", "y", 4, 8)
+        self.assertTrue(onto.validate_values(g)[0])
+
+    @unittest.expectedFailure
+    def test_no_else_skipped(self):
+        # flowrep does not currently pass the original value through a skipped if.
+        g = self._kg(cf_wf_no_else, x=10)
+        self._assert_downstream(g, cf_wf_no_else, "if", "y", 11, 22)
+        self.assertTrue(onto.validate_values(g)[0])
+
+    def test_while(self):
+        no_iteration = self._kg(cf_wf_while, x=10)
+        iterations = self._kg(cf_wf_while, x=1)
+        self._assert_downstream(no_iteration, cf_wf_while, "while", "y", 11, 22)
+        self._assert_downstream(iterations, cf_wf_while, "while", "y", 6, 12)
+        for g in (no_iteration, iterations):
+            for cls in (
+                onto.SNS.while_node,
+                onto.SNS.condition_node,
+                onto.SNS.body_node,
+            ):
+                self.assertEqual(list(g.predicate_objects(cls)), [])
+                self.assertTrue(list(g.subjects(RDFS.subClassOf, cls)))
+            self.assertTrue(onto.validate_values(g)[0])
+        self.assertGreater(
+            self._same_as_count(iterations), self._same_as_count(no_iteration)
+        )
+
+    def test_unexecuted(self):
+        for wf in (cf_wf_if, cf_wf_no_else, cf_wf_while):
+            g = onto.get_knowledge_graph(wf.flowrep_recipe, prefix="W")
+            self.assertTrue(onto.validate_values(g)[0])
+            for kind in (
+                onto.SNS.condition_node,
+                onto.SNS.if_node,
+                onto.SNS.else_node,
+                onto.SNS.body_node,
+            ):
+                for cls in g.subjects(RDFS.subClassOf, kind):
+                    self.assertFalse(list(g.subjects(RDF.type, cls)))
+
+
 if __name__ == "__main__":
     unittest.main()
