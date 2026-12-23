@@ -606,11 +606,11 @@ class SparqlWriter:
             output_with_ind[key.split("_")[0]].append(value)
         prefixes = ["PREFIX pmdco: <https://w3id.org/pmd/co/PMD_>"]
         select_line = "SELECT DISTINCT"
-        for key, value in output_with_ind.items():
-            if len(value) == 1:
-                select_line += " " + value[0]
+        for key, values in output_with_ind.items():
+            if len(values) == 1:
+                select_line += " " + values[0]
             else:
-                select_line += " (COALESCE(" + ", ".join(value) + f") AS ?{key})"
+                select_line += " (COALESCE(" + ", ".join(values) + f") AS ?{key})"
         select_line += " WHERE {"
         optional_dict = defaultdict(list)
         lines = prefixes + [select_line]
