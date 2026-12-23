@@ -8,7 +8,7 @@ from typing import Annotated
 
 import flowrep as fr
 from pyshacl import validate
-from rdflib import OWL, RDF, RDFS, SH, XSD, Graph, Literal, Namespace, compare
+from rdflib import OWL, RDF, RDFS, SH, XSD, BNode, Graph, Literal, Namespace, compare
 from rdflib.compare import graph_diff
 
 from semantikon import kg_to_flowrep as kgf
@@ -1080,6 +1080,97 @@ class TestOntology(unittest.TestCase):
             }"""
         g = onto.function_to_knowledge_graph(prepare_pizza)
         self.assertEqual(next(iter(g.query(query)))[0].toPython(), "output_0")
+
+    def test_function_triples(self):
+        graphs = (
+            onto.function_to_knowledge_graph(f_triples),
+            onto.get_knowledge_graph(wf_triples.flowrep_recipe, include_a_box=False),
+        )
+        for graph in graphs:
+            function = next(
+                node
+                for node in graph.subjects(RDF.type, onto.SNS.workflow_function)
+                if (node, onto.SNS.denoted_by, onto.BASE.f_triples_function_name)
+                in graph
+            )
+            a = next(
+                node
+                for node in graph.objects(function, onto.SNS.has_part)
+                if (node, onto.SNS.local_identifier, Literal("a")) in graph
+                and (node, RDF.type, onto.SNS.input_specification) in graph
+            )
+            b = next(
+                node
+                for node in graph.objects(function, onto.SNS.has_part)
+                if (node, onto.SNS.local_identifier, Literal("b")) in graph
+            )
+            output = next(
+                node
+                for node in graph.objects(function, onto.SNS.has_part)
+                if (node, RDF.type, onto.SNS.output_specification) in graph
+            )
+            self.assert_function_restriction(graph, b, EX.relatedTo, OWL.hasValue, a)
+            self.assert_function_restriction(
+                graph, output, EX.hasSomeRelation, OWL.hasValue, b
+            )
+
+    def assert_function_restriction(self, graph, subject, predicate, kind, target):
+        restrictions = [
+            node
+            for node in graph.objects(subject, RDF.type)
+            if (node, RDF.type, OWL.Restriction) in graph
+            and (node, OWL.onProperty, predicate) in graph
+            and (node, kind, target) in graph
+        ]
+        self.assertEqual(len(restrictions), 1)
+        self.assertNotIn((subject, RDFS.subClassOf, restrictions[0]), graph)
+
+    def test_function_triple_references(self):
+        entity = SemantikonURI(EX.Entity)
+        blank = BNode()
+        graph = onto._function_to_graph(
+            EX.function,
+            {"qualname": "function"},
+            input_args=[
+                {"arg": "x", "label": "X"},
+                {
+                    "arg": "y",
+                    "triples": (
+                        ("inputs.x", EX.relatedTo, "outputs.result"),
+                        (None, EX.hasProperty, entity),
+                        ("self", EX.otherProperty, EX.Value),
+                        ("self", EX.blankProperty, blank),
+                    ),
+                },
+            ],
+            output_args=[
+                {"arg": "result", "triples": (EX.relatedTo, "inputs.X")},
+            ],
+        )
+        x, y, output = (
+            EX.function_input_X,
+            EX.function_input_y,
+            EX.function_output_result,
+        )
+        self.assert_function_restriction(graph, x, EX.relatedTo, OWL.hasValue, output)
+        self.assert_function_restriction(graph, output, EX.relatedTo, OWL.hasValue, x)
+        self.assert_function_restriction(
+            graph, y, EX.hasProperty, OWL.someValuesFrom, EX.Entity
+        )
+        self.assert_function_restriction(
+            graph, y, EX.otherProperty, OWL.hasValue, EX.Value
+        )
+        self.assert_function_restriction(graph, y, EX.blankProperty, OWL.hasValue, blank)
+        self.assertNotIn((entity.get_instance(), RDF.type, EX.Entity), graph)
+
+    def test_function_triple_unknown_reference(self):
+        with self.assertRaisesRegex(ValueError, "inputs.missing"):
+            onto._function_to_graph(
+                EX.function,
+                {"qualname": "function"},
+                input_args=[{"arg": "x", "triples": (EX.relatedTo, "inputs.missing")}],
+                output_args=[],
+            )
 
     def test_graph_to_function(self):
         graph = onto.function_to_knowledge_graph(get_kinetic_energy)
