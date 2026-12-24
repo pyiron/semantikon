@@ -9,6 +9,7 @@ import flowrep as fr
 import networkx as nx
 from pyiron_snippets import retrieve
 from rdflib import OWL, RDF, RDFS, Graph, Literal, URIRef, term
+from rdflib.collection import Collection
 from rdflib.namespace import SH
 
 from semantikon.flowrep_to_networkx import (
@@ -17,7 +18,7 @@ from semantikon.flowrep_to_networkx import (
     TOutputData,
 )
 from semantikon.graph_nodes import IO, Input, Node, Output
-from semantikon.ontology import _NODE_TYPE_CLASSES, SNS
+from semantikon.ontology import _NODE_TYPE_CLASSES, SNS, _literal_to_constant
 
 
 def _flowrep_recipe_from_callable(function: Any, *, node_type: str):
@@ -225,12 +226,118 @@ def _networkx_to_flowrep(G: SemantikonDiGraph) -> fr.schemas.WorkflowRecipe:
 
     def _sorted_ports(node_name: Node, ports) -> list[str]:
         return [
-            n.port
+            G.nodes[n].get("recipe_port", n.port)
             for n in sorted(
                 (p for p in ports if isinstance(p, IO) and p.node == node_name),
                 key=lambda x: G.nodes[x]["position"],
             )
         ]
+
+    def _process_control(node_name: Node, node_type: str):
+        if not G.nodes[node_name].get("recipe_structure"):
+            raise ValueError(
+                f"Control-flow recipe metadata is missing for {node_name}; "
+                "regenerate the knowledge graph with a version that records it."
+            )
+        children = [
+            node
+            for node in G.nodes
+            if isinstance(node, Node) and node.owner == node_name
+        ]
+
+        def part(kind: str, *, optional: bool = False):
+            matches = [node for node in children if G.get_type(node) == kind]
+            if len(matches) != 1:
+                if optional and not matches:
+                    return None
+                raise ValueError(f"{node_name} requires exactly one {kind} part.")
+            node = matches[0]
+            return fr.schemas.LabeledRecipe(
+                label=G.nodes[node].get("recipe_label", node.name),
+                recipe=_process_node(node),
+            )
+
+        condition = part("condition")
+        body = part("if" if node_type == "if_else" else "body")
+        assert condition is not None and body is not None
+        otherwise = part("else", optional=True) if node_type == "if_else" else None
+        child_labels = {
+            node: G.nodes[node].get("recipe_label", node.name) for node in children
+        }
+        child_recipes = {
+            condition.label: condition.recipe,
+            body.label: body.recipe,
+        }
+        if otherwise is not None:
+            child_recipes[otherwise.label] = otherwise.recipe
+        inputs = _sorted_ports(node_name, G.predecessors(node_name))
+        outputs = _sorted_ports(node_name, G.successors(node_name))
+        input_edges: fr.schemas.InputEdges = {}
+        output_sources: dict[fr.schemas.OutputTarget, list[tuple[int, Any]]] = {}
+        for source, target, edge in G.edges(data=True):
+            if "recipe_order" not in edge:
+                continue
+            if (
+                isinstance(source, Input)
+                and source.node == node_name
+                and isinstance(target, Input)
+                and target.node in child_labels
+            ):
+                input_edges[
+                    fr.schemas.TargetHandle(
+                        node=child_labels[target.node], port=target.port
+                    )
+                ] = fr.schemas.InputSource(port=source.port)
+            elif (
+                isinstance(source, Output)
+                and source.node in child_labels
+                and isinstance(target, Output)
+                and target.node == node_name
+            ):
+                label = child_labels[source.node]
+                output_target = fr.schemas.OutputTarget(
+                    port=_normalize_output_label(target.port, outputs)
+                )
+                output_sources.setdefault(output_target, []).append(
+                    (
+                        edge["recipe_order"],
+                        fr.schemas.SourceHandle(
+                            node=label,
+                            port=_normalize_output_label(
+                                source.port, child_recipes[label].outputs
+                            ),
+                        ),
+                    )
+                )
+        case = fr.schemas.ConditionalCase(
+            condition=condition,
+            body=body,
+            condition_output=G.nodes[node_name].get("condition_output"),
+        )
+        description = G.nodes[node_name].get("recipe_description")
+        if node_type == "if_else":
+            return fr.schemas.IfRecipe(
+                inputs=inputs,
+                outputs=outputs,
+                description=description,
+                cases=[case],
+                else_case=otherwise,
+                input_edges=input_edges,
+                prospective_output_edges={
+                    target: [source for _, source in sorted(sources)]
+                    for target, sources in output_sources.items()
+                },
+            )
+        return fr.schemas.WhileRecipe(
+            inputs=inputs,
+            outputs=outputs,
+            description=description,
+            case=case,
+            input_edges=input_edges,
+            output_edges={
+                target: sources[0][1] for target, sources in output_sources.items()
+            },
+        )
 
     def _process_for_each(node_name: Node) -> fr.schemas.ForEachRecipe:
         """
@@ -329,7 +436,16 @@ def _networkx_to_flowrep(G: SemantikonDiGraph) -> fr.schemas.WorkflowRecipe:
     def _process_node(node_name: Node) -> fr.schemas.RecipeDiscrimination:
         node_data = G.nodes[node_name]
         node_type = G.get_type(node_name)
+        if "recipe_type" in node_data:
+            node_type = node_data["recipe_type"]
+            if node_type == "if":
+                node_type = "if_else"
         if node_type == "constant":
+            if "recipe_constant" in node_data:
+                return fr.schemas.ConstantRecipe(
+                    constant=node_data["recipe_constant"],
+                    description=node_data.get("recipe_description"),
+                )
             output_node = list(G.successors(node_name))
             assert (
                 len(output_node) == 1
@@ -339,20 +455,12 @@ def _networkx_to_flowrep(G: SemantikonDiGraph) -> fr.schemas.WorkflowRecipe:
             )
         if node_type == "for_each":
             return _process_for_each(node_name)
+        if node_type in ("if_else", "while"):
+            return _process_control(node_name, node_type)
         func_obj = _get_function_from_dict(node_data.get("function"))
         if node_type == "workflow":
-            sorted_input = [
-                n.port
-                for n in sorted(
-                    G.predecessors(node_name), key=lambda x: G.nodes[x]["position"]
-                )
-            ]
-            sorted_output = [
-                n.port
-                for n in sorted(
-                    G.successors(node_name), key=lambda x: G.nodes[x]["position"]
-                )
-            ]
+            sorted_input = _sorted_ports(node_name, G.predecessors(node_name))
+            sorted_output = _sorted_ports(node_name, G.successors(node_name))
             if func_obj is None:
                 base_recipe = None
             else:
@@ -414,6 +522,16 @@ def _networkx_to_flowrep(G: SemantikonDiGraph) -> fr.schemas.WorkflowRecipe:
                     output_edges[fr.schemas.OutputTarget(port=v_port)] = (
                         fr.schemas.SourceHandle(node=u.node.name, port=u_port)
                     )
+                elif (
+                    isinstance(u, Input)
+                    and u.node == node_name
+                    and isinstance(v, Output)
+                    and v.node == node_name
+                ):
+                    v_port = _normalize_output_label(v.port, sorted_output)
+                    output_edges[fr.schemas.OutputTarget(port=v_port)] = (
+                        fr.schemas.InputSource(port=u.port)
+                    )
             return fr.schemas.WorkflowRecipe(
                 inputs=sorted_input,
                 outputs=sorted_output,
@@ -422,10 +540,18 @@ def _networkx_to_flowrep(G: SemantikonDiGraph) -> fr.schemas.WorkflowRecipe:
                 edges=edges,
                 output_edges=output_edges,
                 reference=base_recipe.reference if base_recipe else None,
-                description=base_recipe.description if base_recipe else None,
+                description=node_data.get(
+                    "recipe_description",
+                    base_recipe.description if base_recipe else None,
+                ),
             )
         if node_type == "atomic":
-            return _flowrep_recipe_from_callable(func_obj, node_type="atomic")
+            atomic = _flowrep_recipe_from_callable(func_obj, node_type="atomic")
+            if "recipe_description" in node_data:
+                atomic = atomic.model_copy(
+                    update={"description": node_data["recipe_description"]}
+                )
+            return atomic
         raise TypeError(f"Unsupported workflow node type: {node_type!r}")
 
     root_node = Node(G.name)
@@ -526,6 +652,7 @@ def _uri_to_node_names(graph: Graph):
         _get_connection_query(SNS.workflow_node, SNS.has_part, SNS.workflow_node)
     ):
         node_graph.add_edge(parent, child)
+    node_graph.add_edges_from(graph.subject_objects(SNS.has_possible_part))
 
     node_dict: dict[URIRef, Node] = {}
     for parent in nx.topological_sort(node_graph):
@@ -594,6 +721,7 @@ def _build_workflow_graph(graph: Graph) -> nx.DiGraph:
         _get_connection_query(SNS.workflow_node, SNS.has_part, SNS.workflow_node)
     ):
         workflow_graph.add_edge(parent_node, child_node)
+    workflow_graph.add_edges_from(graph.subject_objects(SNS.has_possible_part))
     return workflow_graph
 
 
@@ -639,8 +767,26 @@ def _append_loop_metadata_to_graph(graph: Graph, workflow_graph: nx.DiGraph) -> 
         for node_type, cls in _NODE_TYPE_CLASSES.items():
             if (node, RDFS.subClassOf, cls) in graph:
                 workflow_graph.nodes[node]["type"] = node_type
+        for key, prop in (
+            ("recipe_label", SNS.recipe_label),
+            ("recipe_type", SNS.recipe_type),
+            ("recipe_port", SNS.recipe_port),
+            ("recipe_description", SNS.recipe_description),
+            ("recipe_structure", SNS.recipe_structure),
+            ("condition_output", SNS.condition_output),
+        ):
+            value = graph.value(node, prop)
+            if value is not None:
+                workflow_graph.nodes[node][key] = value.toPython()
+        constant = graph.value(node, SNS.recipe_constant)
+        if isinstance(constant, Literal):
+            workflow_graph.nodes[node]["recipe_constant"] = _literal_to_constant(
+                constant
+            )
         if "position" not in workflow_graph.nodes[node]:
-            position = graph.value(node, SNS.has_parameter_position)
+            position = graph.value(node, SNS.parameter_position)
+            if position is None:
+                position = graph.value(node, SNS.has_parameter_position)
             if position is not None:
                 workflow_graph.nodes[node]["position"] = position.toPython()
 
@@ -861,8 +1007,8 @@ def _translate_to_semantikon_digraph(workflow_graph: nx.DiGraph) -> SemantikonDi
     semantikon_digraph = SemantikonDiGraph()
     for node, data in workflow_graph.nodes(data=True):
         semantikon_digraph.add_node(node, **data)
-    for u, v in workflow_graph.edges():
-        semantikon_digraph.add_edge(u, v)
+    for u, v, data in workflow_graph.edges(data=True):
+        semantikon_digraph.add_edge(u, v, **data)
     semantikon_digraph.name = workflow_graph.name
     return semantikon_digraph
 
@@ -877,11 +1023,72 @@ def _kg2digraph(
     workflow_graph = _extract_workflow(all_workflow_graph, workflow_name)
     _append_metadata_to_graph(graph, workflow_graph)
     _append_loop_metadata_to_graph(graph, workflow_graph)
+    for node, data in workflow_graph.nodes(data=True):
+        if (
+            data.get("type") in ("if_else", "while")
+            or data.get("recipe_type") in ("if", "while")
+        ) and not data.get("recipe_structure"):
+            raise ValueError(
+                f"Control-flow recipe metadata is missing for {node}; "
+                "regenerate the knowledge graph with a version that records it."
+            )
+    uri_to_node = {
+        uri: node for uri, node in uri_to_node.items() if uri in workflow_graph
+    }
     uri_to_node_and_io = _uri_to_node_and_io_names(graph, uri_to_node, workflow_graph)
     renamed_workflow_graph = _rename_workflow(
         workflow_graph, uri_to_node, uri_to_node_and_io, graph
     )
-    _reorganize_workflow_graph(renamed_workflow_graph)
+    has_control = any(
+        data.get("recipe_structure") for _, data in workflow_graph.nodes(data=True)
+    )
+    if has_control:
+        if (SNS.recipe_connection, RDF.type, OWL.AnnotationProperty) not in graph:
+            raise ValueError("Control-flow recipe connection metadata is missing.")
+        renamed_workflow_graph.remove_nodes_from(
+            node for node in list(renamed_workflow_graph) if isinstance(node, URIRef)
+        )
+        renamed_workflow_graph.remove_edges_from(
+            (u, v)
+            for u, v in list(renamed_workflow_graph.edges)
+            if isinstance(u, Node) and isinstance(v, Node)
+        )
+        renamed_workflow_graph.name = str(uri_to_node[workflow_name])
+        for target_uri, source_uri in graph.subject_objects(SNS.recipe_connection):
+            if target_uri not in workflow_graph:
+                continue
+            if not isinstance(target_uri, URIRef) or not isinstance(source_uri, URIRef):
+                raise TypeError("Control-flow connections must reference port IRIs.")
+            target = uri_to_node_and_io.get(target_uri)
+            source = uri_to_node_and_io.get(source_uri)
+            if target is None or source is None:
+                raise ValueError(
+                    f"Unknown recipe connection {source_uri!r} to {target_uri!r}."
+                )
+            if not isinstance(target, IO) or not isinstance(source, IO):
+                raise TypeError("Recipe connections must reference ports.")
+            renamed_workflow_graph.add_edge(source, target)
+    else:
+        _reorganize_workflow_graph(renamed_workflow_graph)
+    for target_uri, head in graph.subject_objects(SNS.recipe_sources):
+        if target_uri not in workflow_graph:
+            continue
+        if not isinstance(target_uri, URIRef):
+            raise TypeError(f"Invalid control-flow target {target_uri!r}.")
+        target = uri_to_node_and_io.get(target_uri)
+        if target not in renamed_workflow_graph:
+            raise ValueError(f"Unknown control-flow target {target_uri!r}.")
+        for position, source_uri in enumerate(Collection(graph, head)):
+            if not isinstance(source_uri, URIRef):
+                raise TypeError(f"Invalid control-flow source {source_uri!r}.")
+            source = uri_to_node_and_io.get(source_uri)
+            if source_uri not in workflow_graph or source not in renamed_workflow_graph:
+                raise ValueError(f"Unknown control-flow source {source_uri!r}.")
+            if not renamed_workflow_graph.has_edge(source, target):
+                raise ValueError(
+                    f"Missing recipe connection {source_uri!r} to {target_uri!r}."
+                )
+            renamed_workflow_graph.add_edge(source, target, recipe_order=position)
     _extract_constant_values_from_kg(graph, renamed_workflow_graph, uri_to_node_and_io)
     _reconstruct_constant_nodes(renamed_workflow_graph)
     semantikon_digraph = _translate_to_semantikon_digraph(renamed_workflow_graph)
@@ -893,6 +1100,9 @@ def kg2recipe(
 ) -> fr.schemas.WorkflowRecipe:
     """
     Translate a Semantikon knowledge graph workflow back to flowrep ``WorkflowRecipe``.
+
+    Control-flow graphs require the recipe annotations emitted by current
+    versions of ``get_knowledge_graph``; older graphs must be regenerated.
 
     Args:
         graph (Graph): RDF graph generated by ``semantikon.get_knowledge_graph``.

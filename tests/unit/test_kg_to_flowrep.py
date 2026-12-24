@@ -7,6 +7,14 @@ from semantikon import flowrep_to_networkx as ftn
 from semantikon import get_knowledge_graph, kg2recipe
 from semantikon import kg_to_flowrep as kgf
 from semantikon import ontology as onto
+from tests.unit.test_ontology import (
+    cf_cond,
+    cf_f,
+    cf_wf_if,
+    cf_wf_nested_if,
+    cf_wf_no_else,
+    cf_wf_while,
+)
 
 
 def add_one(a):
@@ -53,6 +61,38 @@ def forwarding_loop(xs, k):
         out.append(p)
         kept.append(x)
     return out, kept
+
+
+@fr.workflow
+def loop_with_if(xs):
+    out = []
+    for x in xs:
+        if cf_cond(x):
+            y = cf_f(x)
+        else:
+            y = add_one(x)
+        out.append(y)
+    return out
+
+
+@fr.workflow
+def if_with_multiple_outputs(x):
+    if cf_cond(x):
+        a = cf_f(x)
+        b = add(x, x)
+    else:
+        a = add(x, x)
+        b = cf_f(x)
+    return a, b
+
+
+@fr.workflow
+def while_with_multiple_outputs(x):
+    y = cf_f(x)
+    while cf_cond(x):
+        x = cf_f(x)
+        y = cf_f(y)
+    return x, y
 
 
 @fr.workflow
@@ -353,6 +393,241 @@ class TestKgToFlowrep(unittest.TestCase):
                 ):
                     graph = get_knowledge_graph(source, prefix="W")
                     self.assertEqual(kg2recipe(graph), recipe)
+
+    def test_control_flow_round_trip(self):
+        for workflow in (
+            cf_wf_if,
+            cf_wf_no_else,
+            cf_wf_while,
+            cf_wf_nested_if,
+            if_with_multiple_outputs,
+            while_with_multiple_outputs,
+        ):
+            recipe = workflow.flowrep_recipe
+            sources = [recipe, fr.wfms.run_recipe(recipe, x=1)]
+            if workflow is not cf_wf_no_else:
+                sources.append(fr.wfms.run_recipe(recipe, x=10))
+            for source in sources:
+                for include_a_box in (False, True):
+                    with self.subTest(
+                        workflow=workflow.__name__,
+                        source=type(source).__name__,
+                        include_a_box=include_a_box,
+                    ):
+                        graph = get_knowledge_graph(
+                            source, prefix="W", include_a_box=include_a_box
+                        )
+                        graph = Graph().parse(data=graph.serialize(format="turtle"))
+                        reconstructed = kg2recipe(graph)
+                        self.assertEqual(reconstructed, recipe)
+                        for x in ((1,) if workflow is cf_wf_no_else else (1, 10)):
+                            original = fr.wfms.run_recipe(recipe, x=x)
+                            result = fr.wfms.run_recipe(reconstructed, x=x)
+                            self.assertEqual(
+                                {
+                                    name: port.value
+                                    for name, port in original.output_ports.items()
+                                },
+                                {
+                                    name: port.value
+                                    for name, port in result.output_ports.items()
+                                },
+                            )
+
+    def test_control_flow_inside_for_each(self):
+        recipe = loop_with_if.flowrep_recipe
+        execution = fr.wfms.run_recipe(recipe, xs=[1, 10])
+        for source in (recipe, execution):
+            graph = get_knowledge_graph(source, include_a_box=False, prefix="W")
+            reconstructed = kg2recipe(graph)
+            self.assertEqual(reconstructed, recipe)
+            self.assertEqual(
+                fr.wfms.run_recipe(reconstructed, xs=[1, 10]).output_ports["out"].value,
+                execution.output_ports["out"].value,
+            )
+
+    def test_control_flow_preserves_case_metadata_and_source_order(self):
+        recipe = cf_wf_if.flowrep_recipe
+        control = recipe.nodes["if_0"]
+        case = control.cases[0].model_copy(update={"condition_output": "output_0"})
+        output_edges = {
+            target: list(reversed(sources))
+            for target, sources in control.prospective_output_edges.items()
+        }
+        control = control.model_copy(
+            update={
+                "cases": [case],
+                "description": "A conditional",
+                "prospective_output_edges": output_edges,
+            }
+        )
+        recipe = recipe.model_copy(update={"nodes": recipe.nodes | {"if_0": control}})
+        graph = get_knowledge_graph(recipe, include_a_box=False, prefix="W")
+        self.assertEqual(kg2recipe(graph), recipe)
+        other = cf_wf_if.flowrep_recipe
+        graph += get_knowledge_graph(other, include_a_box=False, prefix="T")
+        self.assertEqual(kg2recipe(graph, onto.BASE["W_cf_wf_if"]), recipe)
+        self.assertEqual(kg2recipe(graph, onto.BASE["T_cf_wf_if"]), other)
+
+    def test_control_flow_recipe_metadata_changes_generated_namespaces(self):
+        recipe = cf_wf_if.flowrep_recipe
+        control = recipe.nodes["if_0"]
+        reversed_control = control.model_copy(
+            update={
+                "prospective_output_edges": {
+                    target: list(reversed(sources))
+                    for target, sources in control.prospective_output_edges.items()
+                }
+            }
+        )
+        other = recipe.model_copy(
+            update={"nodes": recipe.nodes | {"if_0": reversed_control}}
+        )
+        first = ftn.serialize_instance_to_networkx(fr.wfms.run_recipe(recipe, x=1))
+        second = ftn.serialize_instance_to_networkx(fr.wfms.run_recipe(other, x=1))
+        self.assertNotEqual(first.t_ns, second.t_ns)
+        self.assertNotEqual(first.a_ns, second.a_ns)
+
+    def test_control_flow_with_atomic_and_constant_branches(self):
+        condition = fr.schemas.LabeledRecipe(
+            label="check", recipe=cf_cond.flowrep_recipe
+        )
+        body = fr.schemas.LabeledRecipe(label="yes", recipe=cf_f.flowrep_recipe)
+        otherwise = fr.schemas.LabeledRecipe(
+            label="no", recipe=fr.schemas.ConstantRecipe(constant=42)
+        )
+        control = fr.schemas.IfRecipe(
+            inputs=["x"],
+            outputs=["result"],
+            cases=[fr.schemas.ConditionalCase(condition=condition, body=body)],
+            else_case=otherwise,
+            input_edges={
+                fr.schemas.TargetHandle(node="check", port="x"): fr.schemas.InputSource(
+                    port="x"
+                ),
+                fr.schemas.TargetHandle(node="yes", port="x"): fr.schemas.InputSource(
+                    port="x"
+                ),
+            },
+            prospective_output_edges={
+                fr.schemas.OutputTarget(port="result"): [
+                    fr.schemas.SourceHandle(node="yes", port="output_0"),
+                    fr.schemas.SourceHandle(node="no", port="constant"),
+                ]
+            },
+        )
+        recipe = fr.schemas.WorkflowRecipe(
+            inputs=["x"],
+            outputs=["result"],
+            nodes={"choose": control},
+            input_edges={
+                fr.schemas.TargetHandle(
+                    node="choose", port="x"
+                ): fr.schemas.InputSource(port="x")
+            },
+            edges={},
+            output_edges={
+                fr.schemas.OutputTarget(port="result"): fr.schemas.SourceHandle(
+                    node="choose", port="result"
+                )
+            },
+        )
+        nested = control.model_copy(
+            update={
+                "cases": [
+                    fr.schemas.ConditionalCase(
+                        condition=condition,
+                        body=fr.schemas.LabeledRecipe(label="yes", recipe=control),
+                    )
+                ],
+                "prospective_output_edges": {
+                    fr.schemas.OutputTarget(port="result"): [
+                        fr.schemas.SourceHandle(node="yes", port="result"),
+                        fr.schemas.SourceHandle(node="no", port="constant"),
+                    ]
+                },
+            }
+        )
+        nested_recipe = recipe.model_copy(update={"nodes": {"choose": nested}})
+        for original in (recipe, nested_recipe):
+            for x in (1, 10):
+                execution = fr.wfms.run_recipe(original, x=x)
+                graph = get_knowledge_graph(execution, include_a_box=False, prefix="W")
+                reconstructed = kg2recipe(graph)
+                self.assertEqual(reconstructed, original)
+                self.assertEqual(
+                    fr.wfms.run_recipe(reconstructed, x=x).output_ports["result"].value,
+                    execution.output_ports["result"].value,
+                )
+
+    def test_control_flow_without_recipe_metadata_fails_clearly(self):
+        graph = get_knowledge_graph(cf_wf_if.flowrep_recipe, prefix="W")
+        graph.remove((None, onto.SNS.recipe_structure, None))
+        with self.assertRaisesRegex(
+            ValueError, "Control-flow recipe metadata is missing"
+        ):
+            kg2recipe(graph)
+
+    def test_while_with_atomic_body_and_single_output_label(self):
+        condition = fr.schemas.LabeledRecipe(
+            label="check", recipe=cf_cond.flowrep_recipe
+        )
+        body = fr.schemas.LabeledRecipe(label="step", recipe=cf_f.flowrep_recipe)
+        loop = fr.schemas.WhileRecipe(
+            inputs=["n"],
+            outputs=["n"],
+            case=fr.schemas.ConditionalCase(
+                condition=condition, body=body, condition_output="output_0"
+            ),
+            input_edges={
+                fr.schemas.TargetHandle(node="check", port="x"): fr.schemas.InputSource(
+                    port="n"
+                ),
+                fr.schemas.TargetHandle(node="step", port="x"): fr.schemas.InputSource(
+                    port="n"
+                ),
+            },
+            output_edges={
+                fr.schemas.OutputTarget(port="n"): fr.schemas.SourceHandle(
+                    node="step", port="output_0"
+                )
+            },
+        )
+        recipe = fr.schemas.WorkflowRecipe(
+            inputs=["n"],
+            outputs=["result"],
+            nodes={"loop": loop},
+            input_edges={
+                fr.schemas.TargetHandle(node="loop", port="n"): fr.schemas.InputSource(
+                    port="n"
+                )
+            },
+            edges={},
+            output_edges={
+                fr.schemas.OutputTarget(port="result"): fr.schemas.SourceHandle(
+                    node="loop", port="n"
+                )
+            },
+        )
+        for n in (1, 10):
+            executed = fr.wfms.run_recipe(recipe, n=n)
+            graph = get_knowledge_graph(executed, include_a_box=False, prefix="W")
+            reconstructed = kg2recipe(graph)
+            self.assertEqual(reconstructed, recipe)
+            self.assertEqual(
+                fr.wfms.run_recipe(reconstructed, n=n).output_ports["result"].value,
+                executed.output_ports["result"].value,
+            )
+
+    def test_for_each_round_trip_with_legacy_positions(self):
+        recipe = zipped_loop.flowrep_recipe
+        graph = get_knowledge_graph(recipe, prefix="W")
+        positions = list(graph.subject_objects(onto.SNS.parameter_position))
+        self.assertTrue(positions)
+        for cls, position in positions:
+            graph.remove((cls, onto.SNS.parameter_position, position))
+            graph.add((cls, onto.SNS.has_parameter_position, position))
+        self.assertEqual(kg2recipe(graph), recipe)
 
     def test_multiple_nested_ports_raise(self):
         with self.assertRaises(NotImplementedError):

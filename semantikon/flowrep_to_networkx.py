@@ -173,6 +173,9 @@ class AIOData:
         return attrs
 
 
+SAME_AS = "same_as"
+
+
 class SemantikonRecipeGraph(nx.DiGraph):
     """Workflow recipe (T-Box) graph with deterministic namespace fragments.
 
@@ -263,6 +266,8 @@ class SemantikonRecipeGraph(nx.DiGraph):
 
     def _get_data_node(self, io: IO) -> str:
         while True:
+            if self.nodes[io].get(SAME_AS):
+                return f"{io}_data"
             candidate = [c for c in self.predecessors(io) if isinstance(c, IO)]
             assert len(candidate) <= 1
             if len(candidate) == 0:
@@ -399,6 +404,8 @@ class SemantikonInstanceGraph(nx.DiGraph):
 
     def _get_data_node(self, io: AIO) -> str:
         while True:
+            if self.get_data(io).get(SAME_AS):
+                return f"{io}_data"
             candidate = [c for c in self.predecessors(io) if isinstance(c, AIO)]
             assert len(candidate) <= 1
             if len(candidate) == 0:
@@ -508,6 +515,12 @@ def _raise_not_implemented(message: str) -> None:
 DISTRIBUTOR = "distributor"
 COLLECTOR = "collector"
 FOR_EACH = "for_each"
+IF_ELSE = "if_else"
+WHILE = "while"
+CONDITION = "condition"
+IF = "if"
+ELSE = "else"
+BODY = "body"
 DISTRIBUTOR_INPUT, DISTRIBUTOR_OUTPUT = "items", "item"
 COLLECTOR_INPUT, COLLECTOR_OUTPUT = "item", "items"
 
@@ -547,6 +560,14 @@ class _GraphBuilder:
     iteration, and one distributor output / collector input
     (``AIO.counter``) per scattered / gathered item. A for-each node which has
     not been executed is represented by a single body instance.
+
+    An if/else node and a while node are made of their condition and body
+    nodes (see :meth:`_add_if_else` and :meth:`_add_while`). Since the output
+    of such a node (and the input of a while node which receives the output of
+    the previous body) comes from one of several sources, depending on the
+    branch which was taken, it is flagged with ``same_as``: its data is a node
+    of its own, which is the same as the data of the source, instead of being
+    merged with it.
     """
 
     def __init__(self, root_label: str, prefix: str | None):
@@ -566,6 +587,7 @@ class _GraphBuilder:
         a_name: ANode,
         *,
         workflow_label: Node | None = None,
+        node_type: str | None = None,
     ) -> None:
         metadata: dict[str, Any] = {}
         function = None
@@ -575,6 +597,10 @@ class _GraphBuilder:
             metadata["type"] = "constant"
         elif isinstance(node_data, fr.schemas.ForEachData):
             metadata["type"] = FOR_EACH
+        elif isinstance(node_data, fr.schemas.IfData):
+            metadata["type"] = IF_ELSE
+        elif isinstance(node_data, fr.schemas.WhileData):
+            metadata["type"] = WHILE
         elif isinstance(node_data, fr.schemas.DagData):
             if workflow_label is not None:
                 metadata["label"] = str(workflow_label)
@@ -597,6 +623,22 @@ class _GraphBuilder:
                 )
             )
             metadata["function"] = function_data
+        if node_type is not None:
+            metadata["type"] = node_type
+            metadata["recipe_type"] = node_data.recipe.type.value
+            if isinstance(node_data, fr.schemas.ConstantData):
+                metadata["recipe_constant"] = node_data.recipe.constant
+        if isinstance(node_data, (fr.schemas.IfData, fr.schemas.WhileData)):
+            metadata["recipe_structure"] = True
+            case = (
+                node_data.recipe.cases[0]
+                if isinstance(node_data, fr.schemas.IfData)
+                else node_data.recipe.case
+            )
+            if case.condition_output is not None:
+                metadata["condition_output"] = case.condition_output
+        if node_data.recipe.description is not None:
+            metadata["recipe_description"] = node_data.recipe.description
         self.R.add_node(r_name, **metadata)
         self.A.add_node(a_name, recipe=r_name)
 
@@ -617,7 +659,10 @@ class _GraphBuilder:
         for position, (raw_label, port) in enumerate(node_data.output_ports.items()):
             label = output_labels[position] if raw_label == "output_0" else raw_label
             r_out = Output(node=r_name, port=label)
-            self.R.add_node(r_out, **_io_attrs(position, port))
+            io_data = _io_attrs(position, port)
+            if label != raw_label:
+                io_data["recipe_port"] = raw_label
+            self.R.add_node(r_out, **io_data)
             self.R.add_edge(r_name, r_out)
             a_out = AOutput(node=a_name, port=label)
             self._add_a_io(a_out, r_out, port)
@@ -629,6 +674,10 @@ class _GraphBuilder:
             self._add_dag(node_data, r_name, a_name)
         elif isinstance(node_data, fr.schemas.ForEachData):
             self._add_for_each(node_data, r_name, a_name)
+        elif isinstance(node_data, fr.schemas.IfData):
+            self._add_if_else(node_data, r_name, a_name)
+        elif isinstance(node_data, fr.schemas.WhileData):
+            self._add_while(node_data, r_name, a_name)
 
     def _add_a_io(self, a_io: AIO, r_io: IO, port: Any = None) -> None:
         attrs: dict[str, Any] = {"recipe": r_io}
@@ -847,8 +896,269 @@ class _GraphBuilder:
                 body_outputs,
             )
 
+    def _add_branches(
+        self,
+        node_data: fr.schemas.IfData | fr.schemas.WhileData,
+        r_name: Node,
+        a_name: ANode,
+        branches: dict[str, tuple[fr.schemas.NodeRecipe, str]],
+        names: dict[str, str] | None = None,
+    ) -> tuple[dict[str, Callable[[str], AIO]], dict[str, Callable[[str], AIO]]]:
+        """
+        Add the condition and body nodes of an if/else or a while node.
+
+        The T-Box holds all the nodes of the recipe. The A-Box holds the nodes
+        which were run: each (numbered) iteration of a while node has its own
+        condition and, when true, body. No branch instances are emitted before
+        execution.
+
+        Args:
+            node_data: The flow control node.
+            r_name: The recipe node of the flow control node.
+            a_name: The instance node of the flow control node.
+            branches: The recipe and the node type for each label.
+            names: Optional graph names keyed by the original recipe labels.
+
+        Returns:
+            The input and output port resolvers of the instances, by the label
+            under which they are recorded in the node data.
+        """
+        names = names or {}
+        executed = bool(node_data.nodes)
+        instances: dict[str, tuple[str, ANode, fr.schemas.NodeData]] = {}
+        for label, (recipe, node_type) in branches.items():
+            data = fr.retrospective.datastructures.recipe2data(recipe)
+            name = names.get(label, label)
+            a_node = ANode(name=name, owner=a_name)
+            self._add_body(data, Node(name=name, owner=r_name), a_node, node_type)
+            self.R.nodes[Node(name=name, owner=r_name)]["recipe_label"] = label
+        self.A.remove_nodes_from(
+            [
+                n
+                for n in self.A.nodes
+                if any(
+                    _descends_from(n, ANode(name=names.get(label, label), owner=a_name))
+                    for label in branches
+                )
+            ]
+        )
+        if executed:
+            run = {
+                (
+                    data_label.rsplit("_", 1)[0]
+                    if isinstance(node_data, fr.schemas.WhileData)
+                    else data_label
+                )
+                for data_label in node_data.nodes
+            }
+            for label in run:
+                if label not in branches:
+                    raise ValueError(
+                        f"Unexpected node {label!r} in {r_name}; expected"
+                        f" nodes: {list(branches)}"
+                    )
+            for data_label, data in node_data.nodes.items():
+                label, counter = (
+                    data_label.rsplit("_", 1)
+                    if isinstance(node_data, fr.schemas.WhileData)
+                    else (data_label, "0")
+                )
+                name = names.get(label, label)
+                a_node = ANode(name=name, owner=a_name, counter=int(counter))
+                self._add_body(
+                    data,
+                    Node(name=name, owner=r_name),
+                    a_node,
+                    branches[label][1],
+                )
+                instances[data_label] = (label, a_node, data)
+        a_inputs = {
+            key: _a_port_resolver(AInput, a_node)
+            for key, (_, a_node, _) in instances.items()
+        }
+        a_outputs = {
+            key: _a_port_resolver(AOutput, a_node, outputs=list(data.output_ports))
+            for key, (_, a_node, data) in instances.items()
+        }
+        return a_inputs, a_outputs
+
+    def _add_a_branch_edges(
+        self,
+        node_data: fr.schemas.IfData | fr.schemas.WhileData,
+        a_name: ANode,
+        a_inputs: dict[str, Callable[[str], AIO]],
+        a_outputs: dict[str, Callable[[str], AIO]],
+        passes_through: bool,
+    ) -> None:
+        """
+        A-Box edges of an if/else or a while node follow the recorded execution.
+
+        If ``passes_through`` is True, an output which is not sourced from any
+        node takes the input with the same label.
+        """
+        recipe = node_data.recipe
+        for target, source in node_data.input_edges.items():
+            self.A.add_edge(
+                AInput(node=a_name, port=source.port),
+                a_inputs[target.node](target.port),
+            )
+        for target, source in node_data.edges.items():
+            self.A.add_edge(
+                a_outputs[source.node](source.port),
+                a_inputs[target.node](target.port),
+            )
+        outputs = list(recipe.outputs)
+        sourced = set()
+        for target, source in node_data.output_edges.items():
+            port = _output_port_label(target.port, outputs)
+            a_source: AIO = (
+                AInput(node=a_name, port=source.port)
+                if isinstance(source, fr.schemas.InputSource)
+                else a_outputs[source.node](source.port)
+            )
+            self.A.add_edge(a_source, AOutput(node=a_name, port=port))
+            sourced.add(target.port)
+        if passes_through and node_data.nodes:
+            for label in outputs:
+                if label not in sourced and label in recipe.inputs:
+                    self.A.add_edge(
+                        AInput(node=a_name, port=label),
+                        AOutput(node=a_name, port=_output_port_label(label, outputs)),
+                    )
+
+    def _flag_same_as(self, r_name: Node, outputs: list[str]) -> None:
+        for label in outputs:
+            r_out = Output(node=r_name, port=_output_port_label(label, outputs))
+            self.R.nodes[r_out][SAME_AS] = True
+
+    def _add_if_else(
+        self, node_data: fr.schemas.IfData, r_name: Node, a_name: ANode
+    ) -> None:
+        """
+        An if/else node has one condition, one body, and optionally an else node.
+        Its output data is the same as the output of the body which ran, or,
+        if no case was taken and there is no else node, the matching input.
+        """
+        recipe = node_data.recipe
+        if len(recipe.cases) > 1:
+            raise NotImplementedError(
+                f"elif is not supported in {r_name}; use nested if/else nodes."
+            )
+        branches: dict[str, tuple[fr.schemas.NodeRecipe, str]] = {}
+        for case in recipe.cases:
+            branches[case.condition.label] = (case.condition.recipe, CONDITION)
+            branches[case.body.label] = (case.body.recipe, IF)
+        if recipe.else_case is not None:
+            branches[recipe.else_case.label] = (recipe.else_case.recipe, ELSE)
+        names = {}
+        if recipe.cases:
+            case = recipe.cases[0]
+            for label, original, name in (
+                (case.condition.label, "condition_0", "condition"),
+                (case.body.label, "body_0", "body"),
+            ):
+                if label == original and name not in branches:
+                    names[label] = name
+        a_inputs, a_outputs = self._add_branches(
+            node_data, r_name, a_name, branches, names
+        )
+
+        def r_child(label: str) -> Node:
+            return Node(owner=r_name, name=names.get(label, label))
+
+        outputs = list(recipe.outputs)
+        for target, input_source in recipe.input_edges.items():
+            self.R.add_edge(
+                Input(node=r_name, port=input_source.port),
+                Input(node=r_child(target.node), port=target.port),
+                recipe_order=0,
+            )
+        for target, sources in recipe.prospective_output_edges.items():
+            r_out = Output(node=r_name, port=_output_port_label(target.port, outputs))
+            for position, source in enumerate(sources):
+                self.R.add_edge(
+                    Output(
+                        node=r_child(source.node),
+                        port=_output_port_label(
+                            source.port, list(branches[source.node][0].outputs)
+                        ),
+                    ),
+                    r_out,
+                    recipe_order=position,
+                )
+        passes_through = recipe.else_case is None
+        if passes_through:
+            for label in outputs:
+                if label in recipe.inputs:
+                    self.R.add_edge(
+                        Input(node=r_name, port=label),
+                        Output(node=r_name, port=_output_port_label(label, outputs)),
+                    )
+        self._flag_same_as(r_name, outputs)
+        self._add_a_branch_edges(node_data, a_name, a_inputs, a_outputs, passes_through)
+
+    def _add_while(
+        self, node_data: fr.schemas.WhileData, r_name: Node, a_name: ANode
+    ) -> None:
+        """
+        A while node is made of a condition node and a body node. The inputs of
+        the nodes of the next iteration are the outputs of the previous body.
+        The data of the output of the while node is the same as the data of the
+        output of the last body, or, if the body was not run, of the input.
+        """
+        recipe = node_data.recipe
+        case = recipe.case
+        branches = {
+            case.condition.label: (case.condition.recipe, CONDITION),
+            case.body.label: (case.body.recipe, BODY),
+        }
+        a_inputs, a_outputs = self._add_branches(node_data, r_name, a_name, branches)
+
+        def r_child(label: str) -> Node:
+            return Node(owner=r_name, name=label)
+
+        outputs = list(recipe.outputs)
+        body_outputs = list(case.body.recipe.outputs)
+        for target, input_source in recipe.input_edges.items():
+            self.R.add_edge(
+                Input(node=r_name, port=input_source.port),
+                Input(node=r_child(target.node), port=target.port),
+                recipe_order=0,
+            )
+        for target, source in recipe.output_edges.items():
+            port = _output_port_label(target.port, outputs)
+            self.R.add_edge(
+                Output(
+                    node=r_child(source.node),
+                    port=_output_port_label(source.port, body_outputs),
+                ),
+                Output(node=r_name, port=port),
+                recipe_order=0,
+            )
+            self.R.add_edge(
+                Input(node=r_name, port=target.port),
+                Output(node=r_name, port=port),
+            )
+        for edges in (recipe.body_condition_edges, recipe.body_body_edges):
+            for target, source in edges.items():
+                r_in = Input(node=r_child(target.node), port=target.port)
+                self.R.add_edge(
+                    Output(
+                        node=r_child(source.node),
+                        port=_output_port_label(source.port, body_outputs),
+                    ),
+                    r_in,
+                )
+                self.R.nodes[r_in][SAME_AS] = True
+        self._flag_same_as(r_name, outputs)
+        self._add_a_branch_edges(node_data, a_name, a_inputs, a_outputs, False)
+
     def _add_body(
-        self, body_data: fr.schemas.NodeData, r_body: Node, a_body: ANode
+        self,
+        body_data: fr.schemas.NodeData,
+        r_body: Node,
+        a_body: ANode,
+        node_type: str | None = None,
     ) -> None:
         self.add_node(
             body_data,
@@ -857,6 +1167,7 @@ class _GraphBuilder:
             workflow_label=(
                 Node(r_body.name) if isinstance(body_data, fr.schemas.DagData) else None
             ),
+            node_type=node_type,
         )
 
     def _add_transfer_node(
@@ -1302,6 +1613,15 @@ class _HashGraph:
         Python version, and non-serializable runtime values.
         """
         G_tmp = nx.DiGraph()
+        recipe = G.recipe_graph
+        has_control = any(
+            data.get("recipe_structure") for _, data in recipe.nodes.data()
+        )
+        recipe_hash = (
+            self._get_graph_hash(recipe, with_global_inputs=False)
+            if has_control and isinstance(G, SemantikonInstanceGraph)
+            else None
+        )
 
         for node in G.nodes:
             attrs = {}
@@ -1316,13 +1636,37 @@ class _HashGraph:
                     attrs["value"] = data["default"]
             if isinstance(node, IO):
                 attrs["port"] = node.port
+            if has_control:
+                for key in (
+                    "recipe_label",
+                    "recipe_type",
+                    "recipe_port",
+                    "recipe_description",
+                    "recipe_constant",
+                    "recipe_structure",
+                    "condition_output",
+                ):
+                    if key in data:
+                        attrs[key] = data[key]
+                if recipe_hash is not None:
+                    attrs["recipe_hash"] = recipe_hash
             G_tmp.add_node(node, canon=self._canonical_json(attrs))
-        for u, v in G.edges:
-            G_tmp.add_edge(u, v)
+        for u, v, data in G.edges(data=True):
+            if has_control:
+                G_tmp.add_edge(
+                    u,
+                    v,
+                    canon=self._canonical_json(
+                        {"recipe_order": data.get("recipe_order")}
+                    ),
+                )
+            else:
+                G_tmp.add_edge(u, v)
 
         return nx.algorithms.graph_hashing.weisfeiler_lehman_graph_hash(
             G_tmp,
             node_attr="canon",
+            edge_attr="canon" if has_control else None,
         )
 
 

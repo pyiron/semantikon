@@ -86,12 +86,35 @@ class SNS:
     for_each_node: URIRef = PMD["0000160"]
     distributor_node: URIRef = PMD["0000161"]
     collector_node: URIRef = PMD["0000162"]
+    if_else_node: URIRef = BASE["IfElseNode"]
+    condition_node: URIRef = BASE["ConditionNode"]
+    if_node: URIRef = BASE["IfNode"]
+    else_node: URIRef = BASE["ElseNode"]
+    while_node: URIRef = BASE["WhileNode"]
+    body_node: URIRef = BASE["BodyNode"]
+    has_possible_part: URIRef = BASE["hasPossiblePart"]
+    parameter_position: URIRef = BASE["parameterPosition"]
+    recipe_label: URIRef = BASE["recipeLabel"]
+    recipe_type: URIRef = BASE["recipeType"]
+    recipe_port: URIRef = BASE["recipePort"]
+    recipe_description: URIRef = BASE["recipeDescription"]
+    recipe_constant: URIRef = BASE["recipeConstant"]
+    recipe_structure: URIRef = BASE["recipeStructure"]
+    condition_output: URIRef = BASE["conditionOutput"]
+    recipe_sources: URIRef = BASE["recipeSources"]
+    recipe_connection: URIRef = BASE["recipeConnection"]
 
 
 _NODE_TYPE_CLASSES: dict[str, URIRef] = {
     "for_each": SNS.for_each_node,
     "distributor": SNS.distributor_node,
     "collector": SNS.collector_node,
+    "if_else": SNS.if_else_node,
+    "while": SNS.while_node,
+    "condition": SNS.condition_node,
+    "if": SNS.if_node,
+    "else": SNS.else_node,
+    "body": SNS.body_node,
 }
 
 ud = UnitsDict()
@@ -320,6 +343,10 @@ def get_knowledge_graph(
 ) -> Graph:
     """
     Generate RDF graph from workflow information
+
+    Conditional and loop parts are linked to their recipe class with the
+    ``hasPossiblePart`` annotation rather than an existential ``has_part``
+    restriction. Executed parts are linked to their instance with ``has_part``.
 
     Args:
         wf_dict (fr.schemas.DagData|fr.schemas.WorkflowRecipe): ``flowrep``
@@ -583,6 +610,25 @@ def _wf_node_to_graph(
             )
     if t_box:
         node = BASE[G.t_ns + node_name]
+        for key, prop in (
+            ("recipe_label", SNS.recipe_label),
+            ("recipe_type", SNS.recipe_type),
+            ("recipe_description", SNS.recipe_description),
+            ("recipe_structure", SNS.recipe_structure),
+            ("condition_output", SNS.condition_output),
+        ):
+            if key in data:
+                g.add((prop, RDF.type, OWL.AnnotationProperty))
+                g.add((node, prop, Literal(data[key])))
+        if "recipe_constant" in data:
+            g.add((SNS.recipe_constant, RDF.type, OWL.AnnotationProperty))
+            g.add(
+                (
+                    node,
+                    SNS.recipe_constant,
+                    _constant_to_literal(data["recipe_constant"]),
+                )
+            )
         for io in [G.predecessors(node_name), G.successors(node_name)]:
             for item in io:
                 g += _to_owl_restriction(
@@ -604,11 +650,12 @@ def _wf_node_to_graph(
         g.add((node, RDFS.label, Literal(str(node_name))))
         g.add((node, SNS.local_identifier, Literal(node_name.name)))
         if node_name.owner:
-            g += _to_owl_restriction(
-                BASE[G.t_ns + node_name.owner],
-                SNS.has_part,
-                node,
-            )
+            parent = BASE[G.t_ns + node_name.owner]
+            if _is_conditional_part(G, node_name):
+                g.add((SNS.has_possible_part, RDF.type, OWL.AnnotationProperty))
+                g.add((parent, SNS.has_possible_part, node))
+            else:
+                g += _to_owl_restriction(parent, SNS.has_part, node)
     else:
         node = BASE[G.a_ns + node_name]
         g.add((node, RDF.type, BASE[G.t_ns + G.recipe_of(node_name)]))
@@ -653,6 +700,8 @@ def _is_macro_input(
 
 
 def _input_is_connected(io: IO | Node, G: SemantikonDiGraph) -> bool:
+    if G.get_data(io).get("same_as"):
+        return True
     candidate = list(G.predecessors(io))
     n_predecessors = len(candidate)
     if n_predecessors == 0:
@@ -831,7 +880,7 @@ def _wf_input_to_graph(
         )
     if t_box:
         data_node = BASE[G.t_ns + G._get_data_node(io=node_name)]
-        if _input_is_connected(node_name, G):
+        if _input_is_connected(node_name, G) and not data.get("same_as"):
             out = list(G.predecessors(node_name))
             assert len(out) <= 1
             if len(out) == 1:
@@ -881,6 +930,8 @@ def _wf_input_to_graph(
         has_specified_io=SNS.has_participant,
         t_box=t_box,
     )
+    if data.get("same_as"):
+        g += _same_data_to_graph(node_name, G, t_box)
     return g
 
 
@@ -927,6 +978,57 @@ def _wf_output_to_graph(
         has_specified_io=SNS.has_participant,
         t_box=t_box,
     )
+    if data.get("same_as"):
+        g += _same_data_to_graph(node_name, G, t_box)
+    return g
+
+
+def _to_owl_union(classes: list[URIRef]) -> tuple[BNode, Graph]:
+    g = _get_bound_graph()
+    key = sha256(str(classes).encode("utf-8")).hexdigest()
+    head: URIRef | BNode = RDF.nil
+    for i in reversed(range(len(classes))):
+        item = BNode(f"{key}_{i}")
+        g.add((item, RDF.first, classes[i]))
+        g.add((item, RDF.rest, head))
+        head = item
+    union = BNode(f"union_{key}")
+    g.add((union, RDF.type, OWL.Class))
+    g.add((union, OWL.unionOf, head))
+    return union, g
+
+
+def _same_data_to_graph(
+    node_name: IO,
+    G: SemantikonDiGraph,
+    t_box: bool,
+) -> Graph:
+    """
+    The data of a port which comes from one of several sources (the output of a
+    flow control node, or the input of a while node which is fed by the previous
+    body) is the same as the data of the source. In the T-Box,
+    its class is equivalent to the union of the classes of the sources; in the
+    A-Box, it is the same individual as the data of the source which was used.
+    """
+    g = _get_bound_graph()
+    sources = [p for p in G.predecessors(node_name) if isinstance(p, IO)]
+    if t_box:
+        data_node = BASE[G.t_ns + G._get_data_node(io=node_name)]
+        classes = sorted({BASE[G.t_ns + G._get_data_node(io=p)] for p in sources})
+        if len(classes) == 1:
+            g.add((data_node, OWL.equivalentClass, classes[0]))
+        elif len(classes) > 1:
+            union, union_graph = _to_owl_union(classes)
+            g += union_graph
+            g.add((data_node, OWL.equivalentClass, union))
+    else:
+        data_node = BASE[G.a_ns + G._get_data_node(io=node_name)]
+        for source in sources:
+            g.add((data_node, OWL.sameAs, BASE[G.a_ns + G._get_data_node(io=source)]))
+            source_class = G.recipe_graph._get_data_node(
+                io=cast(IO, G.recipe_of(source))
+            )
+            g.add((data_node, RDF.type, BASE[G.t_ns + source_class]))
     return g
 
 
@@ -943,13 +1045,17 @@ def _wf_io_to_graph(
     g = _get_bound_graph()
     g.add((node, SNS.local_identifier, Literal(node_name.port)))
     if t_box:
+        if "recipe_port" in data:
+            g.add((SNS.recipe_port, RDF.type, OWL.AnnotationProperty))
+            g.add((node, SNS.recipe_port, Literal(data["recipe_port"])))
         g += _to_owl_restriction(node, has_specified_io, data_node)
         g.add((node, RDFS.label, Literal(str(node_name))))
         g.add((node, RDFS.subClassOf, io_assignment))
         if "function" not in G.get_data(node_name.node):
-            # Without function metadata this is the only record of the port order
-            # (for distributors, the position in the zipped ports)
-            g.add((node, SNS.has_parameter_position, Literal(data["position"])))
+            # Recipe order is class metadata; the PMD datatype property would
+            # also make the class IRI an individual.
+            g.add((SNS.parameter_position, RDF.type, OWL.AnnotationProperty))
+            g.add((node, SNS.parameter_position, Literal(data["position"])))
         g.add((data_node, RDFS.subClassOf, SNS.value_specification))
         if "hash" in data:
             g += _to_owl_restriction(data_node, SNS.denoted_by, SNS.identifier)
@@ -1012,6 +1118,22 @@ def _wf_io_to_graph(
     return g
 
 
+def _is_conditional_part(G: SemantikonDiGraph, node: Node) -> bool:
+    """
+    Whether the node is a part of an if/else or a while node. Whether a part
+    precedes another one depends on the data, so it is not a T-Box statement.
+    """
+    owner = node.owner
+    return (
+        owner is not None
+        and owner in G.nodes
+        and (
+            G.nodes[owner].get("type") in ("if_else", "while")
+            or G.nodes[owner].get("recipe_type") in ("if", "while")
+        )
+    )
+
+
 def _parse_precedes(
     G: SemantikonDiGraph,
     t_box: bool,
@@ -1022,6 +1144,8 @@ def _parse_precedes(
             successors = list(_get_successor_nodes(G, node))
             if t_box:
                 for succ in successors:
+                    if _is_conditional_part(G, node):
+                        continue
                     g += _to_owl_restriction(
                         BASE[G.t_ns + node],
                         SNS.precedes,
@@ -1100,6 +1224,38 @@ def _nx_to_kg(G: SemantikonRecipeGraph | SemantikonInstanceGraph, t_box: bool) -
                 t_box=t_box,
             )
 
+    if t_box:
+        if any(data.get("recipe_structure") for _, data in G.nodes.data()):
+            g.add((SNS.recipe_connection, RDF.type, OWL.AnnotationProperty))
+            for source, target in G.edges:
+                if isinstance(source, IO) and isinstance(target, IO):
+                    g.add(
+                        (
+                            BASE[G.t_ns + target],
+                            SNS.recipe_connection,
+                            BASE[G.t_ns + source],
+                        )
+                    )
+        for target in G.nodes:
+            sources = sorted(
+                (
+                    (edge["recipe_order"], BASE[G.t_ns + source])
+                    for source, _, edge in G.in_edges(target, data=True)
+                    if "recipe_order" in edge
+                ),
+                key=lambda pair: pair[0],
+            )
+            if sources:
+                target_uri = BASE[G.t_ns + target]
+                key = sha256(str((target_uri, sources)).encode("utf-8")).hexdigest()
+                head: URIRef | BNode = RDF.nil
+                for index in reversed(range(len(sources))):
+                    item = BNode(f"recipe_sources_{key}_{index}")
+                    g.add((item, RDF.first, sources[index][1]))
+                    g.add((item, RDF.rest, head))
+                    head = item
+                g.add((SNS.recipe_sources, RDF.type, OWL.AnnotationProperty))
+                g.add((target_uri, SNS.recipe_sources, head))
     g += _parse_precedes(G=G, t_box=t_box)
     return g
 
