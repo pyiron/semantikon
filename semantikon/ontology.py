@@ -574,7 +574,9 @@ def _function_to_graph(
                 on_property=predicate,
                 target_class=target,
                 restriction_type=(
-                    OWL.someValuesFrom if isinstance(obj, SemantikonURI) else OWL.hasValue
+                    OWL.someValuesFrom
+                    if isinstance(obj, SemantikonURI)
+                    else OWL.hasValue
                 ),
                 link_predicate=RDF.type,
             )

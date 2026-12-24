@@ -1160,7 +1160,9 @@ class TestOntology(unittest.TestCase):
         self.assert_function_restriction(
             graph, y, EX.otherProperty, OWL.hasValue, EX.Value
         )
-        self.assert_function_restriction(graph, y, EX.blankProperty, OWL.hasValue, blank)
+        self.assert_function_restriction(
+            graph, y, EX.blankProperty, OWL.hasValue, blank
+        )
         self.assertNotIn((entity.get_instance(), RDF.type, EX.Entity), graph)
 
     def test_function_triple_unknown_reference(self):
