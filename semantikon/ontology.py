@@ -563,7 +563,11 @@ def _function_to_graph(
         if triples and not isinstance(triples[0], (list, tuple)):
             triples = [triples]
         for triple in triples:
-            subject, predicate, obj = (None, *triple) if len(triple) == 2 else triple
+            if len(triple) == 2:
+                subject = None
+                predicate, obj = triple
+            else:
+                subject, predicate, obj = triple
             target = (
                 obj.get_class()
                 if isinstance(obj, SemantikonURI)
