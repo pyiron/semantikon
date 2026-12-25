@@ -1165,6 +1165,22 @@ class TestOntology(unittest.TestCase):
         )
         self.assertNotIn((entity.get_instance(), RDF.type, EX.Entity), graph)
 
+    def test_function_triple_semantikon_uri_subject(self):
+        subject = SemantikonURI(EX.Entity)
+        graph = onto._function_to_graph(
+            EX.function,
+            {"qualname": "function"},
+            input_args=[
+                {"arg": "x", "triples": (subject, EX.relatedTo, "self")},
+            ],
+            output_args=[],
+        )
+
+        self.assertIn((subject.get_instance(), RDF.type, EX.Entity), graph)
+        self.assert_function_restriction(
+            graph, subject.get_instance(), EX.relatedTo, OWL.hasValue, EX.function_input_x
+        )
+
     def test_function_triple_unknown_reference(self):
         with self.assertRaisesRegex(ValueError, "inputs.missing"):
             onto._function_to_graph(
