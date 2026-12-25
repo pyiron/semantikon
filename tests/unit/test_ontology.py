@@ -1178,7 +1178,11 @@ class TestOntology(unittest.TestCase):
 
         self.assertIn((subject.get_instance(), RDF.type, EX.Entity), graph)
         self.assert_function_restriction(
-            graph, subject.get_instance(), EX.relatedTo, OWL.hasValue, EX.function_input_x
+            graph,
+            subject.get_instance(),
+            EX.relatedTo,
+            OWL.hasValue,
+            EX.function_input_x,
         )
 
     def test_function_triple_unknown_reference(self):
