@@ -515,6 +515,8 @@ def _function_to_graph(
                 arg_name = f"output_{ii}"
             arg_node = URIRef(f"{f_node}_{io}_{arg_name}")
             arg_nodes.setdefault(f"{io}s.{arg_name}", arg_node)
+            if io == "output" and arg_name == "output_0" and len(io_args) == 1:
+                arg_nodes.setdefault("outputs.output", arg_node)
             if "arg" in arg:
                 arg_nodes[f"{io}s.{arg['arg']}"] = arg_node
             if "triples" in arg:
