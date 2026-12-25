@@ -546,18 +546,16 @@ def _function_to_graph(
                     predicate=SNS.has_constraint,
                 )
 
-    def resolve_term(term: Any, self_node: URIRef) -> URIRef | BNode:
-        if isinstance(term, SemantikonURI):
-            instance = term.get_instance()
-            g.add((instance, RDF.type, term.get_class()))
-            return instance
-        if isinstance(term, (URIRef, BNode)):
-            return term
-        if term is None or term == "self":
-            return self_node
-        if isinstance(term, str) and term in arg_nodes:
+    def resolve_reference(term: str) -> URIRef:
+        if term in arg_nodes:
             return arg_nodes[term]
         raise ValueError(f"IO {term} not found in function")
+
+    def resolve_term(term: Any, self_node: URIRef) -> URIRef | BNode:
+        resolved = _resolve_triple_term(term, self_node, resolve_reference)
+        if isinstance(term, SemantikonURI):
+            g.add((resolved, RDF.type, term.get_class()))
+        return resolved
 
     for arg_node, triples in pending_triples:
         if triples and not isinstance(triples[0], (list, tuple)):
@@ -568,10 +566,8 @@ def _function_to_graph(
                 predicate, obj = triple
             else:
                 subject, predicate, obj = triple
-            target = (
-                obj.get_class()
-                if isinstance(obj, SemantikonURI)
-                else resolve_term(obj, arg_node)
+            target = _resolve_triple_term(
+                obj, arg_node, resolve_reference, semantikon_uri_as_class=True
             )
             g += _to_owl_restriction(
                 base_node=resolve_term(subject, arg_node),
@@ -763,16 +759,34 @@ def _triple_node_to_rdf(
     G: SemantikonDiGraph,
     t_box: bool,
 ) -> IdentifiedNode:
+    def resolve_reference(reference: str) -> URIRef:
+        io = _detect_io_from_str(G=G, seeked_io=reference, ref_io=node_name)
+        namespace = G.t_ns if t_box else G.a_ns
+        return BASE[namespace + io]
+
+    return _resolve_triple_term(
+        term,
+        data_node,
+        resolve_reference,
+        semantikon_uri_as_class=t_box,
+    )
+
+
+def _resolve_triple_term(
+    term: URIRef | BNode | str | None,
+    self_node: URIRef,
+    resolve_reference: Callable[[str], URIRef | BNode],
+    semantikon_uri_as_class: bool = False,
+) -> URIRef | BNode:
     if isinstance(term, SemantikonURI):
-        return term.get_class() if t_box else term.get_instance()
+        return term.get_class() if semantikon_uri_as_class else term.get_instance()
     elif isinstance(term, (URIRef, BNode)):
         return term
     elif term == "self" or term is None:
-        return data_node
+        return self_node
     else:
         assert isinstance(term, str)
-        io = _detect_io_from_str(G=G, seeked_io=term, ref_io=node_name)
-        return BASE[G.t_ns + io] if t_box else BASE[G.a_ns + io]
+        return resolve_reference(term)
 
 
 def _translate_triples(
