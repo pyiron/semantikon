@@ -1224,6 +1224,45 @@ class TestOntology(unittest.TestCase):
             compare.isomorphic(graph, onto._function_to_graph(**parsed)),
         )
 
+    def test_graph_to_function_with_triples(self):
+        graph = onto._function_to_graph(
+            EX.function,
+            {"qualname": "function"},
+            input_args=[
+                {"arg": "x", "uri": EX.Input},
+                {
+                    "arg": "y",
+                    "triples": (
+                        ("inputs.x", EX.relatedTo, "outputs.result"),
+                        (EX.hasProperty, SemantikonURI(EX.Entity)),
+                        (EX.otherProperty, EX.Value),
+                        (EX.selfProperty, "self"),
+                        (EX.blankProperty, BNode()),
+                    ),
+                },
+            ],
+            output_args=[{"arg": "result", "triples": (EX.relatedTo, "inputs.y")}],
+        )
+        graph = Graph().parse(data=graph.serialize(format="turtle"), format="turtle")
+        parsed = kgf._graph_to_function(graph, EX.function)
+
+        self.assertIn(
+            (EX.relatedTo, "outputs.result"), parsed["input_args"][0]["triples"]
+        )
+        self.assertIn((EX.relatedTo, "inputs.y"), parsed["output_args"][0]["triples"])
+        self.assertTrue(
+            any(
+                predicate == EX.hasProperty and isinstance(obj, SemantikonURI)
+                for predicate, obj in parsed["input_args"][1]["triples"]
+            )
+        )
+        self.assertTrue(compare.isomorphic(graph, onto._function_to_graph(**parsed)))
+
+        graph = onto.function_to_knowledge_graph(f_triples)
+        function = next(graph.subjects(RDF.type, onto.SNS.workflow_function))
+        parsed = kgf._graph_to_function(graph, function)
+        self.assertTrue(compare.isomorphic(graph, onto._function_to_graph(**parsed)))
+
     def test_graph_to_function_requires_present_f_node(self):
         graph = onto.function_to_knowledge_graph(get_speed)
         with self.assertRaisesRegex(ValueError, "is not present in the graph"):
