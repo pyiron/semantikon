@@ -17,6 +17,7 @@ from semantikon.flowrep_to_networkx import (
     TOutputData,
 )
 from semantikon.graph_nodes import IO, Input, Node, Output
+from semantikon.metadata import SemantikonURI
 from semantikon.ontology import _NODE_TYPE_CLASSES, SNS
 
 
@@ -112,12 +113,15 @@ def _graph_to_function(graph: Graph, f_node: URIRef) -> dict[str, Any]:
 
     input_args: list[dict[str, Any]] = []
     output_args: list[dict[str, Any]] = []
+    arg_nodes: dict[term.Node, tuple[str, dict[str, Any]]] = {}
 
     for arg_node in graph.objects(f_node, SNS.has_part):
         if (arg_node, RDF.type, SNS.input_specification) in graph:
             target = input_args
+            io = "inputs"
         elif (arg_node, RDF.type, SNS.output_specification) in graph:
             target = output_args
+            io = "outputs"
         else:
             continue
 
@@ -174,6 +178,30 @@ def _graph_to_function(graph: Graph, f_node: URIRef) -> dict[str, Any]:
             arg_data["restrictions"] = tuple(restrictions)
 
         target.append(arg_data)
+        if "arg" in arg_data:
+            arg_nodes[arg_node] = (f"{io}.{arg_data['arg']}", arg_data)
+
+    for arg_node, (_, arg_data) in arg_nodes.items():
+        triples = []
+        for restriction_node in graph.objects(arg_node, RDF.type):
+            if (restriction_node, RDF.type, OWL.Restriction) not in graph:
+                continue
+            predicate = graph.value(restriction_node, OWL.onProperty)
+            if predicate is None:
+                continue
+            obj: str | term.Node | None = graph.value(restriction_node, OWL.hasValue)
+            if obj is None:
+                value = graph.value(restriction_node, OWL.someValuesFrom)
+                if not isinstance(value, URIRef):
+                    continue
+                obj = SemantikonURI(str(value))
+            elif obj == arg_node:
+                obj = "self"
+            elif obj in arg_nodes:
+                obj = arg_nodes[obj][0]
+            triples.append((predicate, obj))
+        if triples:
+            arg_data["triples"] = tuple(triples)
 
     input_args.sort(key=lambda d: (d.get("position", 10**9), str(d.get("arg", ""))))
     output_args.sort(key=lambda d: (d.get("position", 10**9), str(d.get("arg", ""))))

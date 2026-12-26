@@ -183,7 +183,7 @@ def request_values(
 
 
 class TrieNode:
-    def __init__(self):
+    def __init__(self) -> None:
         self.children: dict[str, TrieNode] = {}
         self.terminal = False
 

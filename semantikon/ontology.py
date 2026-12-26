@@ -503,6 +503,8 @@ def _function_to_graph(
         g.add((f_node, SNS.denoted_by, module))
         g.add((module, RDF.type, SNS.import_path))
         g.add((module, SNS.has_value, Literal(data["module"])))
+    arg_nodes: dict[str, URIRef] = {}
+    pending_triples: list[tuple[URIRef, Any]] = []
     for io, io_args in zip(["input", "output"], [input_args, output_args]):
         for ii, arg in enumerate(io_args):
             if "label" in arg:
@@ -512,6 +514,13 @@ def _function_to_graph(
             else:
                 arg_name = f"output_{ii}"
             arg_node = URIRef(f"{f_node}_{io}_{arg_name}")
+            arg_nodes.setdefault(f"{io}s.{arg_name}", arg_node)
+            if io == "output" and arg_name == "output_0" and len(io_args) == 1:
+                arg_nodes.setdefault("outputs.output", arg_node)
+            if "arg" in arg:
+                arg_nodes[f"{io}s.{arg['arg']}"] = arg_node
+            if "triples" in arg:
+                pending_triples.append((arg_node, arg["triples"]))
             if io == "input":
                 g.add((arg_node, RDF.type, SNS.input_specification))
             else:
@@ -538,6 +547,41 @@ def _function_to_graph(
                     data_node=arg_node,
                     predicate=SNS.has_constraint,
                 )
+
+    def resolve_reference(term: str) -> URIRef:
+        if term in arg_nodes:
+            return arg_nodes[term]
+        raise ValueError(f"IO {term} not found in function")
+
+    def resolve_term(term: Any, self_node: URIRef) -> URIRef | BNode:
+        resolved = _resolve_triple_term(term, self_node, resolve_reference)
+        if isinstance(term, SemantikonURI):
+            g.add((resolved, RDF.type, term.get_class()))
+        return resolved
+
+    for arg_node, triples in pending_triples:
+        if triples and not isinstance(triples[0], (list, tuple)):
+            triples = [triples]
+        for triple in triples:
+            if len(triple) == 2:
+                subject = None
+                predicate, obj = triple
+            else:
+                subject, predicate, obj = triple
+            target = _resolve_triple_term(
+                obj, arg_node, resolve_reference, semantikon_uri_as_class=True
+            )
+            g += _to_owl_restriction(
+                base_node=resolve_term(subject, arg_node),
+                on_property=predicate,
+                target_class=target,
+                restriction_type=(
+                    OWL.someValuesFrom
+                    if isinstance(obj, SemantikonURI)
+                    else OWL.hasValue
+                ),
+                link_predicate=RDF.type,
+            )
     return g
 
 
@@ -717,16 +761,34 @@ def _triple_node_to_rdf(
     G: SemantikonDiGraph,
     t_box: bool,
 ) -> IdentifiedNode:
+    def resolve_reference(reference: str) -> URIRef:
+        io = _detect_io_from_str(G=G, seeked_io=reference, ref_io=node_name)
+        namespace = G.t_ns if t_box else G.a_ns
+        return BASE[namespace + io]
+
+    return _resolve_triple_term(
+        term,
+        data_node,
+        resolve_reference,
+        semantikon_uri_as_class=t_box,
+    )
+
+
+def _resolve_triple_term(
+    term: URIRef | BNode | str | None,
+    self_node: URIRef,
+    resolve_reference: Callable[[str], URIRef | BNode],
+    semantikon_uri_as_class: bool = False,
+) -> URIRef | BNode:
     if isinstance(term, SemantikonURI):
-        return term.get_class() if t_box else term.get_instance()
+        return term.get_class() if semantikon_uri_as_class else term.get_instance()
     elif isinstance(term, (URIRef, BNode)):
         return term
     elif term == "self" or term is None:
-        return data_node
+        return self_node
     else:
         assert isinstance(term, str)
-        io = _detect_io_from_str(G=G, seeked_io=term, ref_io=node_name)
-        return BASE[G.t_ns + io] if t_box else BASE[G.a_ns + io]
+        return resolve_reference(term)
 
 
 def _translate_triples(
@@ -1386,10 +1448,11 @@ def _get_successor_nodes(G, node_name):
 
 
 def _to_owl_restriction(
-    base_node: URIRef | None,
+    base_node: URIRef | BNode | None,
     on_property: URIRef,
-    target_class: URIRef | Literal,
+    target_class: URIRef | BNode | Literal,
     restriction_type: URIRef = OWL.someValuesFrom,
+    link_predicate: URIRef = RDFS.subClassOf,
 ) -> Graph:
     g = _get_bound_graph()
     restriction_node = BNode(
@@ -1405,7 +1468,7 @@ def _to_owl_restriction(
     g.add((restriction_node, OWL.onProperty, on_property))
     g.add((restriction_node, restriction_type, target_class))
     if base_node is not None:
-        g.add((base_node, RDFS.subClassOf, restriction_node))
+        g.add((base_node, link_predicate, restriction_node))
 
     return g
 
