@@ -189,19 +189,16 @@ def _graph_to_function(graph: Graph, f_node: URIRef) -> dict[str, Any]:
             predicate = graph.value(restriction_node, OWL.onProperty)
             if predicate is None:
                 continue
-            value = graph.value(restriction_node, OWL.hasValue)
-            if value is not None:
-                if value == arg_node:
-                    obj = "self"
-                elif value in arg_nodes:
-                    obj = arg_nodes[value][0]
-                else:
-                    obj = value
-            else:
+            obj: str | Node | None = graph.value(restriction_node, OWL.hasValue)
+            if obj is None:
                 value = graph.value(restriction_node, OWL.someValuesFrom)
                 if not isinstance(value, URIRef):
                     continue
                 obj = SemantikonURI(str(value))
+            elif obj == arg_node:
+                obj = "self"
+            elif obj in arg_nodes:
+                obj = arg_nodes[obj][0]
             triples.append((predicate, obj))
         if triples:
             arg_data["triples"] = tuple(triples)
