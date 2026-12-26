@@ -189,7 +189,7 @@ def _graph_to_function(graph: Graph, f_node: URIRef) -> dict[str, Any]:
             predicate = graph.value(restriction_node, OWL.onProperty)
             if predicate is None:
                 continue
-            obj: str | Node | None = graph.value(restriction_node, OWL.hasValue)
+            obj: str | term.Node | None = graph.value(restriction_node, OWL.hasValue)
             if obj is None:
                 value = graph.value(restriction_node, OWL.someValuesFrom)
                 if not isinstance(value, URIRef):
